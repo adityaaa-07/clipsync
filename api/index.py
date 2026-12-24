@@ -178,7 +178,7 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
         room["pcs"].add(ws)
     init_msg = {
         "type": "init",
-        "history": room["history"],
+        "history": [{k: v for k, v in it.items() if k != "_ts"} for it in room["history"]],
         "count": len(ROOMS),
         "devices": len(room["clients"]),
         "pcs": len(room["pcs"]),
@@ -211,15 +211,23 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
                 continue
             entry = {k: v for k, v in parsed.items() if k != "action"}
             hist = room["history"]
-            if hist and hist[0].get("kind") == entry["kind"]:
-                if entry["kind"] == "image" and hist[0].get("data") == entry["data"]:
+            now_str = datetime.datetime.now().strftime("%H:%M:%S")
+            now_ts = datetime.datetime.now().timestamp()
+            dup = False
+            for old in hist[:5]:
+                if old.get("kind") != entry["kind"]:
                     continue
-                if entry["kind"] != "image" and hist[0].get("text") == entry["text"]:
-                    continue
-            item = {"id": uuid.uuid4().hex[:8], "time": datetime.datetime.now().strftime("%H:%M:%S"), **entry}
+                same = (old.get("data") == entry["data"]) if entry["kind"] == "image" else (old.get("text") == entry["text"])
+                if same and (old is hist[0] or now_ts - old.get("_ts", 0) < 3):
+                    dup = True
+                    break
+            if dup:
+                continue
+            item = {"id": uuid.uuid4().hex[:8], "time": now_str, "_ts": now_ts, **entry}
             hist.insert(0, item)
             del hist[MAX_HISTORY:]
-            await send_all(room["clients"], json.dumps({"type": "clip", **item}), ws)
+            public_item = {k: v for k, v in item.items() if k != "_ts"}
+            await send_all(room["clients"], json.dumps({"type": "clip", **public_item}), ws)
             await ws.send_text(json.dumps({"type": "ack", "kind": item["kind"], "time": item["time"]}))
     except WebSocketDisconnect:
         pass

@@ -75,6 +75,8 @@
         </div>
       </div>
       <div class="row" style="margin-left:auto">
+        <button id="syncPcBtn" class="subtle-link hidden" type="button" title="Launch Windows background sync">Sync PC</button>
+        <a id="setupPcBtn" class="subtle-link hidden" title="1-time Windows background helper">Setup</a>
         <span id="pcStatus" class="pill hidden">PC Sync: OFF</span>
         <span id="devices" class="pill hidden">1 device</span>
         <span id="rooms" class="pill">Rooms: 0</span>
@@ -121,13 +123,6 @@
         <button class="tab" data-tab="image" type="button">Photos <span id="cImage" class="count">0</span></button>
       </nav>
       <div id="content"></div>
-      <div id="pcHelperRow" class="row hidden" style="margin-top:16px; padding-top:12px; border-top:1px solid #334155; justify-content:space-between">
-        <span class="msg" style="margin:0">Optional: sync even while browser is minimized (Windows)</span>
-        <div class="row">
-          <button id="syncPcBtn" class="subtle-link" type="button">Sync PC</button>
-          <a id="setupPcBtn" class="subtle-link" title="1-time Windows background helper">Download Setup</a>
-        </div>
-      </div>
     </section>
   </div>
 
@@ -143,7 +138,7 @@
     const AUTO_KEY = "clipsync_auto_tab";
     const SETUP_KEY = "clipsync_setup_done";
     let lobbyWs = null, lobbyPing = null, roomWs = null, activeRoom = "", activeTab = "all", items = [], retryTimer = null, pingTimer = null, pongTimer = null, pendingQueue = [], lastMsgAt = 0, retryMs = 1000;
-    let lastAutoText = "", lastAutoImgSig = "", autoReading = false;
+    let lastAutoText = "", lastAutoImgSig = "", autoReading = false, autoPollTimer = null, pendingWriteItem = null;
     const isSendOn = () => localStorage.getItem(SEND_KEY) !== "0";
     const isRecvOn = () => localStorage.getItem(RECV_KEY) !== "0";
     const isAutoOn = () => localStorage.getItem(AUTO_KEY) === "1";
@@ -177,7 +172,7 @@
 
     async function autoReadClipboard(forceSeed = false) {
       if (!activeRoom || !isAutoOn() || !window.isSecureContext || !navigator.clipboard || autoReading) return;
-      if (document.visibilityState !== "visible") return;
+      if (document.visibilityState !== "visible" || !document.hasFocus()) return;
       autoReading = true;
       try {
         if (navigator.clipboard.read) {
@@ -189,7 +184,7 @@
                 const blob = await ci.getType(imgType);
                 const sig = await blobSig(blob);
                 if (sig !== lastAutoImgSig) {
-                  if (forceSeed || !isSendOn()) { lastAutoImgSig = forceSeed ? sig : lastAutoImgSig; return; }
+                  if (forceSeed || !isSendOn()) { if (forceSeed) lastAutoImgSig = sig; return; }
                   lastAutoImgSig = sig;
                   lastAutoText = "";
                   await sendImage(new File([blob], "clipboard.png", { type: imgType }));
@@ -217,7 +212,11 @@
 
     async function autoWriteIncoming(item) {
       if (!isAutoOn() || !isRecvOn() || !window.isSecureContext || !navigator.clipboard) return;
-      if (document.visibilityState !== "visible" || !document.hasFocus()) return;
+      if (document.visibilityState !== "visible" || !document.hasFocus()) {
+        pendingWriteItem = item;
+        return;
+      }
+      pendingWriteItem = null;
       try {
         if (item.kind === "image" && window.ClipboardItem && navigator.clipboard.write) {
           const blob = await (await fetch(item.data)).blob();
@@ -234,6 +233,18 @@
           $("roomMsg").textContent = "Auto-copied incoming text to clipboard!";
         }
       } catch {}
+    }
+
+    function startAutoPoll() {
+      clearInterval(autoPollTimer);
+      autoPollTimer = setInterval(() => {
+        if (!activeRoom || !isAutoOn()) return;
+        if (pendingWriteItem && document.hasFocus()) {
+          autoWriteIncoming(pendingWriteItem);
+          return;
+        }
+        autoReadClipboard(false);
+      }, 1000);
     }
 
     const classify = (text) => (!text.trim().includes("\n") && URL_RE.test(text.trim()) ? "url" : "text");
@@ -314,6 +325,14 @@
     }
 
     function addItem(item) {
+      if (!item || !item.kind) return;
+      const same = (a, b) => a.kind === b.kind && (a.kind === "image" ? a.data === b.data : normText(a.text) === normText(b.text));
+      if (item.id && items.some((i) => i.id === item.id)) return;
+      if (items.length && same(items[0], item)) {
+        items[0].time = item.time || items[0].time;
+        render();
+        return;
+      }
       items.unshift(item);
       if (items.length > 20) items.length = 20;
       render();
@@ -614,18 +633,22 @@
       $("logoutBtn").classList.remove("hidden");
       if (isWinDesktop()) {
         $("setupPcBtn").href = `/api/setup.bat?room=${encodeURIComponent(code)}`;
-        $("pcHelperRow").classList.remove("hidden");
+        $("syncPcBtn").classList.remove("hidden");
+        if (!isSetupDone()) $("setupPcBtn").classList.remove("hidden");
+        else $("setupPcBtn").classList.add("hidden");
       }
       history.replaceState(null, "", "/" + code);
       openRoom(code);
-      if (isAutoOn()) autoReadClipboard(true);
+      if (isAutoOn()) { startAutoPoll(); autoReadClipboard(true); }
     }
 
     function leaveRoom() {
       activeRoom = "";
       pendingQueue = [];
+      pendingWriteItem = null;
       lastAutoText = "";
       lastAutoImgSig = "";
+      clearInterval(autoPollTimer);
       clearTimeout(retryTimer);
       stopHeartbeat();
       if (roomWs) { const old = roomWs; roomWs = null; old.close(); }
@@ -636,7 +659,8 @@
       $("devices").classList.add("hidden");
       $("pcStatus").classList.add("hidden");
       $("logoutBtn").classList.add("hidden");
-      $("pcHelperRow").classList.add("hidden");
+      $("syncPcBtn").classList.add("hidden");
+      $("setupPcBtn").classList.add("hidden");
       $("lobby").classList.remove("hidden");
       $("pad").value = "";
       items = [];
@@ -664,14 +688,17 @@
       localStorage.setItem(AUTO_KEY, next ? "1" : "0");
       updateToggles();
       if (next) {
-        $("roomMsg").textContent = "Auto-Sync Tab ON: granting clipboard permission once enables zero-download sync while focused.";
+        $("roomMsg").textContent = "Auto-Sync Tab ON: syncing automatically while this tab is open.";
+        startAutoPoll();
         await autoReadClipboard(false);
       } else {
+        clearInterval(autoPollTimer);
         $("roomMsg").textContent = "Auto-Sync Tab turned OFF.";
       }
     };
     $("setupPcBtn").onclick = () => {
       localStorage.setItem(SETUP_KEY, "1");
+      $("setupPcBtn").classList.add("hidden");
       $("roomMsg").textContent = "Run ClipSync-Setup.bat once for optional background sync (works when minimized).";
     };
     let syncCooldown = false;
@@ -768,7 +795,13 @@
     const wakeSocket = () => {
       if (activeRoom) {
         sendPing();
-        if (isAutoOn()) autoReadClipboard(false);
+        if (isAutoOn()) {
+          startAutoPoll();
+          setTimeout(() => {
+            if (pendingWriteItem && document.hasFocus()) autoWriteIncoming(pendingWriteItem);
+            else autoReadClipboard(false);
+          }, 150);
+        }
       } else if (!lobbyWs) {
         openLobby();
       }
