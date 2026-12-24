@@ -75,8 +75,6 @@
         </div>
       </div>
       <div class="row" style="margin-left:auto">
-        <a id="setupPcBtn" class="btn hidden" title="1-time Windows auto-sync installer">Setup PC</a>
-        <button id="syncPcBtn" class="hidden" type="button" title="Auto-sync this Windows PC clipboard">Sync PC</button>
         <span id="pcStatus" class="pill hidden">PC Sync: OFF</span>
         <span id="devices" class="pill hidden">1 device</span>
         <span id="rooms" class="pill">Rooms: 0</span>
@@ -97,6 +95,7 @@
 
     <section id="room" class="card hidden">
       <div class="switches" aria-label="Device sync toggles">
+        <button id="autoSyncToggle" class="switch-off" type="button" title="Zero-download clipboard sync while this tab is open">Auto-Sync Tab: OFF</button>
         <button id="sendToggle" class="switch-on" type="button" title="Toggle sending copied messages from this device only">Send: ON</button>
         <button id="recvToggle" class="switch-on" type="button" title="Toggle receiving copied messages on this device only">Receive: ON</button>
       </div>
@@ -122,6 +121,13 @@
         <button class="tab" data-tab="image" type="button">Photos <span id="cImage" class="count">0</span></button>
       </nav>
       <div id="content"></div>
+      <div id="pcHelperRow" class="row hidden" style="margin-top:16px; padding-top:12px; border-top:1px solid #334155; justify-content:space-between">
+        <span class="msg" style="margin:0">Optional: sync even while browser is minimized (Windows)</span>
+        <div class="row">
+          <button id="syncPcBtn" class="subtle-link" type="button">Sync PC</button>
+          <a id="setupPcBtn" class="subtle-link" title="1-time Windows background helper">Download Setup</a>
+        </div>
+      </div>
     </section>
   </div>
 
@@ -134,29 +140,100 @@
     const MAX_DIM = 1400;
     const SEND_KEY = "clipsync_send_enabled";
     const RECV_KEY = "clipsync_receive_enabled";
+    const AUTO_KEY = "clipsync_auto_tab";
     const SETUP_KEY = "clipsync_setup_done";
     let lobbyWs = null, lobbyPing = null, roomWs = null, activeRoom = "", activeTab = "all", items = [], retryTimer = null, pingTimer = null, pongTimer = null, pendingQueue = [], lastMsgAt = 0, retryMs = 1000;
+    let lastAutoText = "", lastAutoImgSig = "", autoReading = false;
     const isSendOn = () => localStorage.getItem(SEND_KEY) !== "0";
     const isRecvOn = () => localStorage.getItem(RECV_KEY) !== "0";
+    const isAutoOn = () => localStorage.getItem(AUTO_KEY) === "1";
     const isSetupDone = () => localStorage.getItem(SETUP_KEY) === "1";
+    const normText = (s) => String(s || "").replace(/\r\n/g, "\n");
 
     function updatePcBadge(pcs) {
       const el = $("pcStatus");
       el.textContent = pcs > 0 ? `PC Sync: ON (${pcs})` : "PC Sync: OFF";
       el.className = pcs > 0 ? "pill on" : "pill";
-      if (pcs > 0 && isWinDesktop()) {
-        localStorage.setItem(SETUP_KEY, "1");
-        $("setupPcBtn").classList.add("hidden");
-      }
+      if (pcs > 0 && isWinDesktop()) localStorage.setItem(SETUP_KEY, "1");
     }
 
     function updateToggles() {
       const sOn = isSendOn();
       const rOn = isRecvOn();
+      const aOn = isAutoOn();
+      $("autoSyncToggle").textContent = `Auto-Sync Tab: ${aOn ? "ON" : "OFF"}`;
+      $("autoSyncToggle").className = aOn ? "switch-on" : "switch-off";
       $("sendToggle").textContent = `Send: ${sOn ? "ON" : "OFF"}`;
       $("sendToggle").className = sOn ? "switch-on" : "switch-off";
       $("recvToggle").textContent = `Receive: ${rOn ? "ON" : "OFF"}`;
       $("recvToggle").className = rOn ? "switch-on" : "switch-off";
+    }
+
+    async function blobSig(blob) {
+      const buf = await blob.arrayBuffer();
+      const hash = await crypto.subtle.digest("SHA-256", buf);
+      return Array.from(new Uint8Array(hash)).slice(0, 12).map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    async function autoReadClipboard(forceSeed = false) {
+      if (!activeRoom || !isAutoOn() || !window.isSecureContext || !navigator.clipboard || autoReading) return;
+      if (document.visibilityState !== "visible") return;
+      autoReading = true;
+      try {
+        if (navigator.clipboard.read) {
+          try {
+            const clipItems = await navigator.clipboard.read();
+            for (const ci of clipItems) {
+              const imgType = ci.types.find((t) => t.startsWith("image/"));
+              if (imgType) {
+                const blob = await ci.getType(imgType);
+                const sig = await blobSig(blob);
+                if (sig !== lastAutoImgSig) {
+                  if (forceSeed || !isSendOn()) { lastAutoImgSig = forceSeed ? sig : lastAutoImgSig; return; }
+                  lastAutoImgSig = sig;
+                  lastAutoText = "";
+                  await sendImage(new File([blob], "clipboard.png", { type: imgType }));
+                }
+                return;
+              }
+            }
+          } catch {}
+        }
+        if (navigator.clipboard.readText) {
+          const text = normText(await navigator.clipboard.readText());
+          if (text && text !== lastAutoText) {
+            if (forceSeed) { lastAutoText = text; return; }
+            if (!isSendOn()) return;
+            lastAutoText = text;
+            lastAutoImgSig = "";
+            sendText(text);
+          }
+        }
+      } catch {
+      } finally {
+        autoReading = false;
+      }
+    }
+
+    async function autoWriteIncoming(item) {
+      if (!isAutoOn() || !isRecvOn() || !window.isSecureContext || !navigator.clipboard) return;
+      if (document.visibilityState !== "visible" || !document.hasFocus()) return;
+      try {
+        if (item.kind === "image" && window.ClipboardItem && navigator.clipboard.write) {
+          const blob = await (await fetch(item.data)).blob();
+          const png = blob.type === "image/png" ? blob : await toPngBlob(blob);
+          lastAutoImgSig = await blobSig(png);
+          lastAutoText = "";
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+          $("roomMsg").textContent = "Auto-copied incoming photo to clipboard!";
+        } else if (item.text) {
+          const t = normText(item.text);
+          lastAutoText = t;
+          lastAutoImgSig = "";
+          await navigator.clipboard.writeText(t);
+          $("roomMsg").textContent = "Auto-copied incoming text to clipboard!";
+        }
+      } catch {}
     }
 
     const classify = (text) => (!text.trim().includes("\n") && URL_RE.test(text.trim()) ? "url" : "text");
@@ -478,6 +555,7 @@
           if (!isRecvOn()) { $("roomMsg").textContent = "Incoming clip ignored (Receive is OFF for this device)."; return; }
           addItem(d);
           $("roomMsg").textContent = `Received ${d.kind === "image" ? "photo" : d.kind} at ${d.time}.`;
+          autoWriteIncoming(d);
         } else if (d.type === "clear") {
           items = [];
           render();
@@ -536,19 +614,18 @@
       $("logoutBtn").classList.remove("hidden");
       if (isWinDesktop()) {
         $("setupPcBtn").href = `/api/setup.bat?room=${encodeURIComponent(code)}`;
-        if (!isSetupDone()) $("setupPcBtn").classList.remove("hidden");
-        else $("setupPcBtn").classList.add("hidden");
-        $("syncPcBtn").classList.remove("hidden");
+        $("pcHelperRow").classList.remove("hidden");
       }
       history.replaceState(null, "", "/" + code);
       openRoom(code);
-      if (isSetupDone()) launchPcClient(code);
+      if (isAutoOn()) autoReadClipboard(true);
     }
 
     function leaveRoom() {
-      const wasInRoom = Boolean(activeRoom);
       activeRoom = "";
       pendingQueue = [];
+      lastAutoText = "";
+      lastAutoImgSig = "";
       clearTimeout(retryTimer);
       stopHeartbeat();
       if (roomWs) { const old = roomWs; roomWs = null; old.close(); }
@@ -559,14 +636,12 @@
       $("devices").classList.add("hidden");
       $("pcStatus").classList.add("hidden");
       $("logoutBtn").classList.add("hidden");
-      $("setupPcBtn").classList.add("hidden");
-      $("syncPcBtn").classList.add("hidden");
+      $("pcHelperRow").classList.add("hidden");
       $("lobby").classList.remove("hidden");
       $("pad").value = "";
       items = [];
       render();
       history.replaceState(null, "", "/");
-      if (wasInRoom && isWinDesktop()) triggerProtocol("clipsync://stop");
       openLobby();
     }
 
@@ -584,10 +659,20 @@
     $("roomInput").addEventListener("keydown", (e) => { if (e.key === "Enter") enterRoom($("roomInput").value); });
     $("homeBtn").onclick = leaveRoom;
     $("logoutBtn").onclick = leaveRoom;
+    $("autoSyncToggle").onclick = async () => {
+      const next = !isAutoOn();
+      localStorage.setItem(AUTO_KEY, next ? "1" : "0");
+      updateToggles();
+      if (next) {
+        $("roomMsg").textContent = "Auto-Sync Tab ON: granting clipboard permission once enables zero-download sync while focused.";
+        await autoReadClipboard(false);
+      } else {
+        $("roomMsg").textContent = "Auto-Sync Tab turned OFF.";
+      }
+    };
     $("setupPcBtn").onclick = () => {
       localStorage.setItem(SETUP_KEY, "1");
-      setTimeout(() => $("setupPcBtn").classList.add("hidden"), 400);
-      $("roomMsg").textContent = "Run ClipSync-Setup.bat once — it installs and starts auto-sync immediately.";
+      $("roomMsg").textContent = "Run ClipSync-Setup.bat once for optional background sync (works when minimized).";
     };
     let syncCooldown = false;
     $("syncPcBtn").onclick = () => {
@@ -680,11 +765,21 @@
 
     $("modal").onclick = () => $("modal").classList.add("hidden");
 
-    const wakeSocket = () => { if (activeRoom) sendPing(); else if (!lobbyWs) openLobby(); };
+    const wakeSocket = () => {
+      if (activeRoom) {
+        sendPing();
+        if (isAutoOn()) autoReadClipboard(false);
+      } else if (!lobbyWs) {
+        openLobby();
+      }
+    };
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") wakeSocket(); });
     window.addEventListener("focus", wakeSocket);
     window.addEventListener("online", wakeSocket);
     window.addEventListener("pageshow", wakeSocket);
+    if (navigator.clipboard && navigator.clipboard.addEventListener) {
+      navigator.clipboard.addEventListener("clipboardchange", () => { if (activeRoom && isAutoOn()) autoReadClipboard(false); });
+    }
     window.addEventListener("beforeunload", () => {
       stopHeartbeat();
       if (roomWs) { const old = roomWs; roomWs = null; old.close(); }

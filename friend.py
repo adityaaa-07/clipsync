@@ -53,8 +53,14 @@ def setup_once() -> None:
         pkgs.append(("win32clipboard", "pywin32"))
     missing = [pkg for mod, pkg in pkgs if not can_import(mod)]
     if missing:
+        py_exe = Path(sys.executable).with_name("python.exe")
+        pip_py = str(py_exe if py_exe.exists() else Path(sys.executable))
         log(f"[SETUP] Installing: {', '.join(missing)}")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
+        subprocess.check_call(
+            [pip_py, "-m", "pip", "install", *missing],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     for mod, pkg in pkgs:
         if not can_import(mod):
             raise RuntimeError(f"Package '{pkg}' failed to import after install.")
