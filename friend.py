@@ -144,6 +144,8 @@ def img_to_url(img) -> tuple[str, str]:
 
 
 async def run_sync(ws_url: str, room: str) -> None:
+    if not (can_import("websockets") and can_import("pyperclip") and can_import("PIL")):
+        setup_once()
     import pyperclip
     import websockets
     from PIL import Image, ImageGrab
