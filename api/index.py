@@ -10,7 +10,6 @@ from fastapi.responses import FileResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 INDEX_FILE = Path(__file__).resolve().parent.parent / "index.html"
-FRIEND_FILE = Path(__file__).resolve().parent.parent / "friend.py"
 ROOMS: dict[str, dict] = {}
 LOBBY_CLIENTS: set[WebSocket] = set()
 ALPHABET = string.ascii_uppercase + string.digits
@@ -66,6 +65,10 @@ def parse_message(raw: str) -> dict | None:
     return None
 
 
+def public_item(item: dict) -> dict:
+    return {k: v for k, v in item.items() if k != "_ts"}
+
+
 async def send_all(clients: set[WebSocket], payload: str, skip: WebSocket | None = None) -> None:
     for client in list(clients):
         if client is not skip:
@@ -82,10 +85,6 @@ async def broadcast_stats() -> None:
         await send_all(room["clients"], payload)
 
 
-def presence_payload(room: dict) -> str:
-    return json.dumps({"type": "presence", "devices": len(room["clients"]), "pcs": len(room["pcs"])})
-
-
 @app.get("/")
 def serve_home() -> FileResponse:
     return FileResponse(INDEX_FILE)
@@ -99,51 +98,9 @@ def serve_favicon() -> Response:
 @app.get("/api/rooms/new")
 async def create_room() -> dict[str, str]:
     code = generate_code()
-    ROOMS[code] = {"history": [], "clients": set(), "pcs": set()}
+    ROOMS[code] = {"history": [], "clients": set()}
     await broadcast_stats()
     return {"room_code": code}
-
-
-@app.get("/api/friend.py")
-def download_friend() -> Response:
-    if not FRIEND_FILE.exists():
-        return Response(status_code=404)
-    return FileResponse(FRIEND_FILE, filename="friend.py", media_type="text/plain")
-
-
-@app.get("/api/setup.bat")
-def download_setup(request: Request, room: str = "") -> Response:
-    host = request.headers.get("host", request.url.netloc)
-    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-    if proto not in ("http", "https") or not re.match(r"^[A-Za-z0-9.:-]+$", host):
-        return Response(status_code=400)
-    code = clean_code(room)
-    target = f"clipsync://{host}/{code}" if ROOM_RE.match(code) else ""
-    lines = [
-        "@echo off",
-        "title ClipSync PC Setup",
-        'set "PY=python"',
-        "python --version >nul 2>&1 || set \"PY=py -3\"",
-        "%PY% --version >nul 2>&1 || (echo ERROR: Install Python from https://python.org/downloads/ first! & pause & exit /b 1)",
-        'set "DIR=%LOCALAPPDATA%\\ClipSync"',
-        'mkdir "%DIR%" >nul 2>&1',
-        "echo Downloading ClipSync helper...",
-        f'curl -fL "{proto}://{host}/api/friend.py" -o "%DIR%\\friend.py" || (echo ERROR: Download failed! & pause & exit /b 1)',
-        "echo Setting up packages and protocol...",
-        '%PY% "%DIR%\\friend.py" --setup || (echo ERROR: Setup failed! & pause & exit /b 1)',
-    ]
-    if target:
-        lines.append(f'%PY% "%DIR%\\friend.py" --launch "{target}"')
-    lines.extend([
-        "echo.",
-        "echo DONE! ClipSync PC auto-sync is installed and running.",
-        "pause",
-    ])
-    return Response(
-        content="\r\n".join(lines),
-        media_type="application/octet-stream",
-        headers={"Content-Disposition": 'attachment; filename="ClipSync-Setup.bat"'},
-    )
 
 
 @app.websocket("/ws/lobby")
@@ -169,25 +126,20 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
         await ws.close(code=1008)
         return
     await ws.accept()
-    is_pc = ws.query_params.get("role") == "pc"
     created = code not in ROOMS
-    room = ROOMS.setdefault(code, {"history": [], "clients": set(), "pcs": set()})
-    room.setdefault("pcs", set())
+    room = ROOMS.setdefault(code, {"history": [], "clients": set()})
     room["clients"].add(ws)
-    if is_pc:
-        room["pcs"].add(ws)
     init_msg = {
         "type": "init",
-        "history": [{k: v for k, v in it.items() if k != "_ts"} for it in room["history"]],
+        "history": [public_item(it) for it in room["history"]],
         "count": len(ROOMS),
         "devices": len(room["clients"]),
-        "pcs": len(room["pcs"]),
     }
     await ws.send_text(json.dumps(init_msg))
     if created:
         await broadcast_stats()
     else:
-        await send_all(room["clients"], presence_payload(room), ws)
+        await send_all(room["clients"], json.dumps({"type": "presence", "devices": len(room["clients"])}), ws)
     try:
         while True:
             raw = await ws.receive_text()
@@ -211,8 +163,8 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
                 continue
             entry = {k: v for k, v in parsed.items() if k != "action"}
             hist = room["history"]
-            now_str = datetime.datetime.now().strftime("%H:%M:%S")
-            now_ts = datetime.datetime.now().timestamp()
+            now_dt = datetime.datetime.now()
+            now_ts = now_dt.timestamp()
             dup = False
             for old in hist[:5]:
                 if old.get("kind") != entry["kind"]:
@@ -223,22 +175,20 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
                     break
             if dup:
                 continue
-            item = {"id": uuid.uuid4().hex[:8], "time": now_str, "_ts": now_ts, **entry}
+            item = {"id": uuid.uuid4().hex[:8], "time": now_dt.strftime("%H:%M:%S"), "_ts": now_ts, **entry}
             hist.insert(0, item)
             del hist[MAX_HISTORY:]
-            public_item = {k: v for k, v in item.items() if k != "_ts"}
-            await send_all(room["clients"], json.dumps({"type": "clip", **public_item}), ws)
+            await send_all(room["clients"], json.dumps({"type": "clip", **public_item(item)}), ws)
             await ws.send_text(json.dumps({"type": "ack", "kind": item["kind"], "time": item["time"]}))
     except WebSocketDisconnect:
         pass
     finally:
         room["clients"].discard(ws)
-        room["pcs"].discard(ws)
         if not room["clients"] and code in ROOMS:
             del ROOMS[code]
             await broadcast_stats()
         elif code in ROOMS:
-            await send_all(room["clients"], presence_payload(room))
+            await send_all(room["clients"], json.dumps({"type": "presence", "devices": len(room["clients"])}))
 
 
 @app.get("/{room_code}")

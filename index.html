@@ -75,9 +75,6 @@
         </div>
       </div>
       <div class="row" style="margin-left:auto">
-        <button id="syncPcBtn" class="subtle-link hidden" type="button" title="Launch Windows background sync">Sync PC</button>
-        <a id="setupPcBtn" class="subtle-link hidden" title="1-time Windows background helper">Setup</a>
-        <span id="pcStatus" class="pill hidden">PC Sync: OFF</span>
         <span id="devices" class="pill hidden">1 device</span>
         <span id="rooms" class="pill">Rooms: 0</span>
         <button id="logoutBtn" class="danger hidden" type="button">Logout</button>
@@ -136,21 +133,12 @@
     const SEND_KEY = "clipsync_send_enabled";
     const RECV_KEY = "clipsync_receive_enabled";
     const AUTO_KEY = "clipsync_auto_tab";
-    const SETUP_KEY = "clipsync_setup_done";
     let lobbyWs = null, lobbyPing = null, roomWs = null, activeRoom = "", activeTab = "all", items = [], retryTimer = null, pingTimer = null, pongTimer = null, pendingQueue = [], lastMsgAt = 0, retryMs = 1000;
     let lastAutoText = "", lastAutoImgSig = "", autoReading = false, autoPollTimer = null, pendingWriteItem = null;
     const isSendOn = () => localStorage.getItem(SEND_KEY) !== "0";
     const isRecvOn = () => localStorage.getItem(RECV_KEY) !== "0";
     const isAutoOn = () => localStorage.getItem(AUTO_KEY) === "1";
-    const isSetupDone = () => localStorage.getItem(SETUP_KEY) === "1";
     const normText = (s) => String(s || "").replace(/\r\n/g, "\n");
-
-    function updatePcBadge(pcs) {
-      const el = $("pcStatus");
-      el.textContent = pcs > 0 ? `PC Sync: ON (${pcs})` : "PC Sync: OFF";
-      el.className = pcs > 0 ? "pill on" : "pill";
-      if (pcs > 0 && isWinDesktop()) localStorage.setItem(SETUP_KEY, "1");
-    }
 
     function updateToggles() {
       const sOn = isSendOn();
@@ -563,13 +551,11 @@
           items = isRecvOn() ? (d.history || []) : [];
           $("rooms").textContent = `Rooms: ${d.count}`;
           setDevices(d.devices || 1);
-          updatePcBadge(d.pcs || 0);
           render();
         } else if (d.type === "stats") {
           $("rooms").textContent = `Rooms: ${d.count}`;
         } else if (d.type === "presence") {
           setDevices(d.devices || 1);
-          updatePcBadge(d.pcs || 0);
         } else if (d.type === "clip") {
           if (!isRecvOn()) { $("roomMsg").textContent = "Incoming clip ignored (Receive is OFF for this device)."; return; }
           addItem(d);
@@ -596,22 +582,6 @@
       };
     }
 
-    const isWinDesktop = () => /Windows/i.test(navigator.userAgent) && !/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
-
-    function triggerProtocol(uri) {
-      const a = document.createElement("a");
-      a.href = uri;
-      a.style.display = "none";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    }
-
-    function launchPcClient(code) {
-      if (!isWinDesktop() || !code) return;
-      triggerProtocol(`clipsync://${location.host}/${encodeURIComponent(code)}`);
-    }
-
     function enterRoom(raw) {
       const code = raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
       if (code.length < 4 || code.length > 12) { $("lobbyMsg").textContent = "Enter a valid room code (4-12 letters/numbers)."; return; }
@@ -629,14 +599,7 @@
       $("homeBtn").classList.remove("hidden");
       $("roomMeta").classList.remove("hidden");
       $("devices").classList.remove("hidden");
-      $("pcStatus").classList.remove("hidden");
       $("logoutBtn").classList.remove("hidden");
-      if (isWinDesktop()) {
-        $("setupPcBtn").href = `/api/setup.bat?room=${encodeURIComponent(code)}`;
-        $("syncPcBtn").classList.remove("hidden");
-        if (!isSetupDone()) $("setupPcBtn").classList.remove("hidden");
-        else $("setupPcBtn").classList.add("hidden");
-      }
       history.replaceState(null, "", "/" + code);
       openRoom(code);
       if (isAutoOn()) { startAutoPoll(); autoReadClipboard(true); }
@@ -657,10 +620,7 @@
       $("homeBtn").classList.add("hidden");
       $("roomMeta").classList.add("hidden");
       $("devices").classList.add("hidden");
-      $("pcStatus").classList.add("hidden");
       $("logoutBtn").classList.add("hidden");
-      $("syncPcBtn").classList.add("hidden");
-      $("setupPcBtn").classList.add("hidden");
       $("lobby").classList.remove("hidden");
       $("pad").value = "";
       items = [];
@@ -696,32 +656,16 @@
         $("roomMsg").textContent = "Auto-Sync Tab turned OFF.";
       }
     };
-    $("setupPcBtn").onclick = () => {
-      localStorage.setItem(SETUP_KEY, "1");
-      $("setupPcBtn").classList.add("hidden");
-      $("roomMsg").textContent = "Run ClipSync-Setup.bat once for optional background sync (works when minimized).";
-    };
-    let syncCooldown = false;
-    $("syncPcBtn").onclick = () => {
-      if (syncCooldown) return;
-      syncCooldown = true;
-      $("syncPcBtn").disabled = true;
-      launchPcClient(activeRoom);
-      $("roomMsg").textContent = "Launching PC clipboard sync...";
-      setTimeout(() => { syncCooldown = false; $("syncPcBtn").disabled = false; }, 2500);
-    };
     $("sendToggle").onclick = () => {
       const next = !isSendOn();
       localStorage.setItem(SEND_KEY, next ? "1" : "0");
       updateToggles();
-      if (isWinDesktop()) triggerProtocol(`clipsync://prefs?send=${next ? 1 : 0}&recv=${isRecvOn() ? 1 : 0}`);
       $("roomMsg").textContent = next ? "Sending turned ON for this device." : "Sending turned OFF for this device only.";
     };
     $("recvToggle").onclick = () => {
       const next = !isRecvOn();
       localStorage.setItem(RECV_KEY, next ? "1" : "0");
       updateToggles();
-      if (isWinDesktop()) triggerProtocol(`clipsync://prefs?send=${isSendOn() ? 1 : 0}&recv=${next ? 1 : 0}`);
       $("roomMsg").textContent = next ? "Receiving turned ON for this device." : "Receiving turned OFF for this device only.";
     };
     updateToggles();
