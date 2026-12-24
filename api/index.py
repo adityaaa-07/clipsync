@@ -210,9 +210,15 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
                 await send_all(room["clients"], json.dumps({"type": "clear"}), ws)
                 continue
             entry = {k: v for k, v in parsed.items() if k != "action"}
+            hist = room["history"]
+            if hist and hist[0].get("kind") == entry["kind"]:
+                if entry["kind"] == "image" and hist[0].get("data") == entry["data"]:
+                    continue
+                if entry["kind"] != "image" and hist[0].get("text") == entry["text"]:
+                    continue
             item = {"id": uuid.uuid4().hex[:8], "time": datetime.datetime.now().strftime("%H:%M:%S"), **entry}
-            room["history"].insert(0, item)
-            del room["history"][MAX_HISTORY:]
+            hist.insert(0, item)
+            del hist[MAX_HISTORY:]
             await send_all(room["clients"], json.dumps({"type": "clip", **item}), ws)
             await ws.send_text(json.dumps({"type": "ack", "kind": item["kind"], "time": item["time"]}))
     except WebSocketDisconnect:

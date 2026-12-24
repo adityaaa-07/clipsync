@@ -589,7 +589,15 @@
       setTimeout(() => $("setupPcBtn").classList.add("hidden"), 400);
       $("roomMsg").textContent = "Run ClipSync-Setup.bat once — it installs and starts auto-sync immediately.";
     };
-    $("syncPcBtn").onclick = () => { launchPcClient(activeRoom); $("roomMsg").textContent = "Launching PC clipboard sync..."; };
+    let syncCooldown = false;
+    $("syncPcBtn").onclick = () => {
+      if (syncCooldown) return;
+      syncCooldown = true;
+      $("syncPcBtn").disabled = true;
+      launchPcClient(activeRoom);
+      $("roomMsg").textContent = "Launching PC clipboard sync...";
+      setTimeout(() => { syncCooldown = false; $("syncPcBtn").disabled = false; }, 2500);
+    };
     $("sendToggle").onclick = () => {
       const next = !isSendOn();
       localStorage.setItem(SEND_KEY, next ? "1" : "0");
