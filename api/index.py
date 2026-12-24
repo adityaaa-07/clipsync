@@ -1,9 +1,12 @@
 import json
 import secrets
 import string
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from pathlib import Path
+from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 
 app = FastAPI()
+INDEX_FILE = Path(__file__).resolve().parent.parent / "index.html"
 ROOMS: dict[str, dict] = {}
 LOBBY_CLIENTS: set[WebSocket] = set()
 ALPHABET = string.ascii_uppercase + string.digits
@@ -34,6 +37,16 @@ async def broadcast_stats() -> None:
     await send_all(LOBBY_CLIENTS, payload)
     for room in list(ROOMS.values()):
         await send_all(room["clients"], payload)
+
+
+@app.get("/")
+def serve_home() -> FileResponse:
+    return FileResponse(INDEX_FILE)
+
+
+@app.get("/favicon.ico")
+def serve_favicon() -> Response:
+    return Response(status_code=204)
 
 
 @app.get("/api/rooms/new")
@@ -89,3 +102,8 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
         if not room["clients"] and code in ROOMS:
             del ROOMS[code]
             await broadcast_stats()
+
+
+@app.get("/{room_code}")
+def serve_room(room_code: str) -> FileResponse:
+    return FileResponse(INDEX_FILE)
