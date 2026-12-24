@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClipSync</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; padding: 16px; }
+    .wrap { max-width: 680px; margin: 0 auto; }
+    .bar, .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .bar { justify-content: space-between; margin-bottom: 16px; min-height: 40px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 20px; }
+    .hidden { display: none; }
+    input, textarea, button { font: inherit; font-size: 16px; border-radius: 10px; border: 1px solid #475569; }
+    input, textarea { width: 100%; background: #0f172a; color: #f8fafc; padding: 12px; outline: none; }
+    textarea { min-height: 240px; resize: vertical; margin: 12px 0; line-height: 1.5; }
+    button { border: none; padding: 10px 14px; font-weight: 600; cursor: pointer; background: #334155; color: #f8fafc; }
+    .primary { background: #2563eb; } .danger { background: #dc2626; }
+    .icon { width: 40px; height: 40px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+    .pill { background: #1e293b; border: 1px solid #334155; padding: 6px 12px; border-radius: 999px; font-size: 14px; margin-left: auto; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; display: inline-block; } .dot.on { background: #22c55e; }
+    .code { font-family: monospace; font-size: 20px; letter-spacing: 0.1em; } .msg { color: #94a3b8; font-size: 14px; min-height: 20px; margin: 10px 0 0; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="bar">
+      <button id="homeBtn" class="icon hidden" aria-label="Home" title="Back to lobby"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 10.5L12 3l9 7.5V21a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg></button>
+      <span id="rooms" class="pill">Rooms: 0</span>
+    </header>
+    <section id="lobby" class="card">
+      <h2 style="margin:0 0 14px">ClipSync</h2>
+      <button id="createBtn" class="primary" style="width:100%">Create New Room</button>
+      <div class="row" style="margin-top:12px; flex-wrap:nowrap"><input id="roomInput" placeholder="Enter room code" autocomplete="off" /><button id="joinBtn">Join Room</button></div>
+      <p id="lobbyMsg" class="msg"></p>
+    </section>
+    <section id="room" class="card hidden">
+      <div class="row" style="justify-content:space-between">
+        <div class="row"><span id="dot" class="dot"></span><strong id="roomCode" class="code"></strong></div>
+        <button id="copyCodeBtn">Copy Code</button>
+      </div>
+      <textarea id="pad" placeholder="Paste or type text here..."></textarea>
+      <div class="row"><button id="copyTextBtn" class="primary">Copy Text</button><button id="clearBtn" class="danger">Clear</button></div>
+      <p id="roomMsg" class="msg"></p>
+    </section>
+  </div>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    let lobbyWs = null, roomWs = null, activeRoom = "", sendTimer = null, retryTimer = null;
+    function copy(text, out) {
+      const done = () => { out.textContent = "Copied!"; };
+      const fallback = () => { const t = document.createElement("textarea"); t.value = text; document.body.appendChild(t); t.select(); document.execCommand("copy"); t.remove(); done(); };
+      if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done).catch(fallback);
+      else fallback();
+    }
+    function openLobby() {
+      if (lobbyWs) return;
+      const ws = new WebSocket(`${proto}//${location.host}/ws/lobby`);
+      lobbyWs = ws;
+      ws.onmessage = (e) => { if (lobbyWs !== ws) return; const d = JSON.parse(e.data); if (d.type === "stats") $("rooms").textContent = `Rooms: ${d.count}`; };
+      ws.onclose = () => { if (lobbyWs === ws) lobbyWs = null; if (!activeRoom) retryTimer = setTimeout(openLobby, 2000); };
+    }
+    function openRoom(code) {
+      clearTimeout(retryTimer);
+      if (roomWs) { const old = roomWs; roomWs = null; old.close(); }
+      const ws = new WebSocket(`${proto}//${location.host}/ws/room/${encodeURIComponent(code)}`);
+      roomWs = ws;
+      ws.onopen = () => { if (roomWs === ws) $("dot").classList.add("on"); };
+      ws.onmessage = (e) => {
+        if (roomWs !== ws) return;
+        const d = JSON.parse(e.data);
+        if (d.type === "init") { $("pad").value = d.text || ""; $("rooms").textContent = `Rooms: ${d.count}`; }
+        if (d.type === "update") $("pad").value = d.text || "";
+        if (d.type === "stats") $("rooms").textContent = `Rooms: ${d.count}`;
+      };
+      ws.onclose = () => { if (roomWs !== ws) return; roomWs = null; $("dot").classList.remove("on"); if (activeRoom === code) retryTimer = setTimeout(() => openRoom(code), 2000); };
+    }
+    function enterRoom(raw) {
+      const code = raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
+      if (!code) { $("lobbyMsg").textContent = "Enter a valid room code."; return; }
+      activeRoom = code;
+      if (lobbyWs) { const old = lobbyWs; lobbyWs = null; old.close(); }
+      $("roomCode").textContent = code;
+      $("lobby").classList.add("hidden");
+      $("room").classList.remove("hidden");
+      $("homeBtn").classList.remove("hidden");
+      history.replaceState(null, "", "/" + code);
+      openRoom(code);
+    }
+    function goHome() {
+      activeRoom = ""; clearTimeout(sendTimer); clearTimeout(retryTimer);
+      if (roomWs) { const old = roomWs; roomWs = null; old.close(); }
+      $("dot").classList.remove("on"); $("room").classList.add("hidden"); $("homeBtn").classList.add("hidden");
+      $("lobby").classList.remove("hidden"); $("pad").value = ""; history.replaceState(null, "", "/");
+      openLobby();
+    }
+    $("createBtn").onclick = async () => { try { const r = await fetch("/api/rooms/new"); if (!r.ok) throw new Error(`HTTP ${r.status}`); enterRoom((await r.json()).room_code); } catch (e) { $("lobbyMsg").textContent = "Error: " + e.message; } };
+    $("joinBtn").onclick = () => enterRoom($("roomInput").value);
+    $("roomInput").addEventListener("keydown", (e) => { if (e.key === "Enter") enterRoom($("roomInput").value); });
+    $("homeBtn").onclick = goHome;
+    $("copyCodeBtn").onclick = () => copy(activeRoom, $("roomMsg"));
+    $("copyTextBtn").onclick = () => copy($("pad").value, $("roomMsg"));
+    $("clearBtn").onclick = () => { $("pad").value = ""; if (roomWs && roomWs.readyState === 1) roomWs.send(JSON.stringify({ type: "update", text: "" })); };
+    $("pad").addEventListener("input", () => { clearTimeout(sendTimer); sendTimer = setTimeout(() => { if (roomWs && roomWs.readyState === 1) roomWs.send(JSON.stringify({ type: "update", text: $("pad").value })); }, 120); });
+    const startCode = location.pathname.replace(/^\/+|\/+$/g, "");
+    if (startCode) enterRoom(startCode); else openLobby();
+  </script>
+</body>
+</html>
