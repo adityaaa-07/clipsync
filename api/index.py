@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 INDEX_FILE = Path(__file__).resolve().parent.parent / "index.html"
+FRIEND_FILE = Path(__file__).resolve().parent.parent / "friend.py"
 ROOMS: dict[str, dict] = {}
 LOBBY_CLIENTS: set[WebSocket] = set()
 ALPHABET = string.ascii_uppercase + string.digits
@@ -99,6 +100,32 @@ async def create_room() -> dict[str, str]:
     return {"room_code": code}
 
 
+@app.get("/api/friend.py")
+def download_friend() -> Response:
+    if not FRIEND_FILE.exists():
+        return Response(status_code=404)
+    return FileResponse(FRIEND_FILE, filename="friend.py", media_type="text/plain")
+
+
+@app.get("/api/setup.bat")
+def download_setup(request: Request, room: str = "") -> Response:
+    host = request.headers.get("host", request.url.netloc)
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+    if proto not in ("http", "https") or not re.match(r"^[A-Za-z0-9.:-]+$", host):
+        return Response(status_code=400)
+    code = clean_code(room)
+    launch = f'start "" "clipsync://{host}/{code}"' if ROOM_RE.match(code) else ""
+    script = "\r\n".join([
+        "@echo off",
+        'mkdir "%LOCALAPPDATA%\\ClipSync" >nul 2>&1',
+        f'curl -sSL "{proto}://{host}/api/friend.py" -o "%LOCALAPPDATA%\\ClipSync\\friend.py"',
+        'python "%LOCALAPPDATA%\\ClipSync\\friend.py"',
+        launch,
+        "pause",
+    ])
+    return Response(content=script, media_type="application/octet-stream", headers={"Content-Disposition": 'attachment; filename="ClipSync-Setup.bat"'})
+
+
 @app.websocket("/ws/lobby")
 async def ws_lobby(ws: WebSocket) -> None:
     await ws.accept()
@@ -127,7 +154,18 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
     await (broadcast_stats() if created else send_all(room["clients"], json.dumps({"type": "presence", "devices": len(room["clients"])}), ws))
     try:
         while True:
-            parsed = parse_message(await ws.receive_text())
+            raw = await ws.receive_text()
+            try:
+                peek = json.loads(raw)
+                if isinstance(peek, dict) and peek.get("type") == "ping":
+                    await ws.send_text(json.dumps({"type": "pong"}))
+                    continue
+                if isinstance(peek, dict) and peek.get("type") == "image" and len(str(peek.get("data", ""))) > MAX_IMAGE_LEN:
+                    await ws.send_text(json.dumps({"type": "error", "message": "Image too large (max ~2.5 MB)."}))
+                    continue
+            except json.JSONDecodeError:
+                pass
+            parsed = parse_message(raw)
             if not parsed:
                 continue
             if parsed["action"] == "clear":

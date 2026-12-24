@@ -73,6 +73,7 @@
         </div>
       </div>
       <div class="row" style="margin-left:auto">
+        <a id="setupPcBtn" class="btn hidden" title="1-time Windows auto-sync installer">Setup PC</a>
         <button id="syncPcBtn" class="hidden" type="button" title="Auto-sync this Windows PC clipboard">Sync PC</button>
         <span id="devices" class="pill hidden">1 device</span>
         <span id="rooms" class="pill">Rooms: 0</span>
@@ -130,7 +131,7 @@
     const MAX_DIM = 1400;
     const SEND_KEY = "clipsync_send_enabled";
     const RECV_KEY = "clipsync_receive_enabled";
-    let lobbyWs = null, roomWs = null, activeRoom = "", activeTab = "all", items = [], retryTimer = null;
+    let lobbyWs = null, roomWs = null, activeRoom = "", activeTab = "all", items = [], retryTimer = null, pingTimer = null, pongTimer = null, pendingQueue = [];
     const isSendOn = () => localStorage.getItem(SEND_KEY) !== "0";
     const isRecvOn = () => localStorage.getItem(RECV_KEY) !== "0";
 
@@ -337,27 +338,62 @@
       root.appendChild(grid);
     }
 
+    function queueOrSend(payload) {
+      if (roomWs && roomWs.readyState === 1) {
+        roomWs.send(JSON.stringify(payload));
+        return true;
+      }
+      pendingQueue.push(payload);
+      if (pendingQueue.length > 20) pendingQueue.shift();
+      if (activeRoom) openRoom(activeRoom);
+      return false;
+    }
+
+    function flushQueue() {
+      while (pendingQueue.length && roomWs && roomWs.readyState === 1) {
+        roomWs.send(JSON.stringify(pendingQueue.shift()));
+      }
+    }
+
+    function stopHeartbeat() {
+      clearInterval(pingTimer);
+      clearTimeout(pongTimer);
+      pingTimer = null;
+      pongTimer = null;
+    }
+
+    function sendPing() {
+      if (!activeRoom) return;
+      if (!roomWs || roomWs.readyState !== 1) { openRoom(activeRoom); return; }
+      try { roomWs.send(JSON.stringify({ type: "ping" })); } catch { openRoom(activeRoom); return; }
+      clearTimeout(pongTimer);
+      pongTimer = setTimeout(() => { if (activeRoom) openRoom(activeRoom); }, 4500);
+    }
+
+    function startHeartbeat() {
+      stopHeartbeat();
+      pingTimer = setInterval(sendPing, 15000);
+    }
+
     function sendText(text) {
       if (!isSendOn()) { $("roomMsg").textContent = "Sending is OFF for this device."; return; }
       if (!text) { $("roomMsg").textContent = "Paste or type text first."; return; }
-      if (!roomWs || roomWs.readyState !== 1) { $("roomMsg").textContent = "Reconnecting..."; return; }
       const kind = classify(text);
-      roomWs.send(JSON.stringify({ type: "clip", text }));
+      const sentNow = queueOrSend({ type: "clip", text });
       addItem({ kind, text, time: nowTime() });
       $("pad").value = "";
-      $("roomMsg").textContent = `Sent ${kind}.`;
+      $("roomMsg").textContent = sentNow ? `Sent ${kind}.` : `Queued ${kind} — sending on reconnect...`;
     }
 
     async function sendImage(file) {
       if (!isSendOn()) { $("roomMsg").textContent = "Sending is OFF for this device."; return; }
       if (!file || !file.type.startsWith("image/")) { $("roomMsg").textContent = "Select an image file."; return; }
-      if (!roomWs || roomWs.readyState !== 1) { $("roomMsg").textContent = "Reconnecting..."; return; }
       try {
         $("roomMsg").textContent = "Preparing photo...";
         const img = await compressImage(file);
-        roomWs.send(JSON.stringify({ type: "image", ...img }));
+        const sentNow = queueOrSend({ type: "image", ...img });
         addItem({ kind: "image", ...img, time: nowTime() });
-        $("roomMsg").textContent = `Sent photo (${img.name}).`;
+        $("roomMsg").textContent = sentNow ? `Sent photo (${img.name}).` : `Queued photo (${img.name}) — sending on reconnect...`;
       } catch (e) {
         $("roomMsg").textContent = "Image error: " + e.message;
       }
@@ -381,13 +417,21 @@
 
     function openRoom(code) {
       clearTimeout(retryTimer);
+      stopHeartbeat();
       if (roomWs) { const old = roomWs; roomWs = null; old.close(); }
       const ws = new WebSocket(`${proto}//${location.host}/ws/room/${encodeURIComponent(code)}`);
       roomWs = ws;
-      ws.onopen = () => { if (roomWs === ws) $("dot").classList.add("on"); };
+      ws.onopen = () => {
+        if (roomWs !== ws) return;
+        $("dot").classList.add("on");
+        startHeartbeat();
+        flushQueue();
+      };
       ws.onmessage = (e) => {
         if (roomWs !== ws) return;
         const d = JSON.parse(e.data);
+        if (d.type === "pong") { clearTimeout(pongTimer); pongTimer = null; return; }
+        if (d.type === "error") { $("roomMsg").textContent = d.message || "Server rejected message."; return; }
         if (d.type === "init") {
           items = isRecvOn() ? (d.history || []) : [];
           $("rooms").textContent = `Rooms: ${d.count}`;
@@ -412,8 +456,9 @@
       ws.onclose = () => {
         if (roomWs !== ws) return;
         roomWs = null;
+        stopHeartbeat();
         $("dot").classList.remove("on");
-        if (activeRoom === code) retryTimer = setTimeout(() => openRoom(code), 2000);
+        if (activeRoom === code) retryTimer = setTimeout(() => openRoom(code), 1500);
       };
     }
 
@@ -451,7 +496,11 @@
       $("roomMeta").classList.remove("hidden");
       $("devices").classList.remove("hidden");
       $("logoutBtn").classList.remove("hidden");
-      if (isWinDesktop()) $("syncPcBtn").classList.remove("hidden");
+      if (isWinDesktop()) {
+        $("setupPcBtn").href = `/api/setup.bat?room=${encodeURIComponent(code)}`;
+        $("setupPcBtn").classList.remove("hidden");
+        $("syncPcBtn").classList.remove("hidden");
+      }
       history.replaceState(null, "", "/" + code);
       openRoom(code);
       launchPcClient(code);
@@ -460,7 +509,9 @@
     function leaveRoom() {
       const wasInRoom = Boolean(activeRoom);
       activeRoom = "";
+      pendingQueue = [];
       clearTimeout(retryTimer);
+      stopHeartbeat();
       if (roomWs) { const old = roomWs; roomWs = null; old.close(); }
       $("dot").classList.remove("on");
       $("room").classList.add("hidden");
@@ -468,6 +519,7 @@
       $("roomMeta").classList.add("hidden");
       $("devices").classList.add("hidden");
       $("logoutBtn").classList.add("hidden");
+      $("setupPcBtn").classList.add("hidden");
       $("syncPcBtn").classList.add("hidden");
       $("lobby").classList.remove("hidden");
       $("pad").value = "";
@@ -574,6 +626,17 @@
     });
 
     $("modal").onclick = () => $("modal").classList.add("hidden");
+
+    const wakeSocket = () => { if (activeRoom) sendPing(); else if (!lobbyWs) openLobby(); };
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") wakeSocket(); });
+    window.addEventListener("focus", wakeSocket);
+    window.addEventListener("online", wakeSocket);
+    window.addEventListener("pageshow", wakeSocket);
+    window.addEventListener("beforeunload", () => {
+      stopHeartbeat();
+      if (roomWs) { const old = roomWs; roomWs = null; old.close(); }
+      if (lobbyWs) { const old = lobbyWs; lobbyWs = null; old.close(); }
+    });
 
     const startCode = location.pathname.replace(/^\/+|\/+$/g, "");
     if (startCode) enterRoom(startCode);

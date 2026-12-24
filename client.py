@@ -1,4 +1,4 @@
-import asyncio, base64, ctypes, hashlib, io, json, os, signal, sys, tempfile, threading
+import asyncio, base64, ctypes, hashlib, io, json, os, signal, subprocess, sys, tempfile, threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 import pyperclip, websockets
@@ -39,7 +39,10 @@ def stop_previous() -> None:
     try:
         old_pid = int(PID_FILE.read_text(encoding="utf-8").strip())
         if old_pid != os.getpid():
-            os.kill(old_pid, signal.SIGTERM)
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/PID", str(old_pid), "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                os.kill(old_pid, signal.SIGTERM)
     except Exception:
         pass
 
@@ -91,7 +94,12 @@ def img_to_url(img) -> str:
         rgb = rgb.resize((int(rgb.width * scale), int(rgb.height * scale)))
     buf = io.BytesIO()
     rgb.save(buf, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    raw = buf.getvalue()
+    if len(raw) <= 1_200_000:
+        return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+    jbuf = io.BytesIO()
+    rgb.save(jbuf, format="JPEG", quality=85)
+    return "data:image/jpeg;base64," + base64.b64encode(jbuf.getvalue()).decode("ascii")
 
 
 def read_clipboard() -> tuple[str, object, str]:
@@ -191,6 +199,8 @@ async def listen_updates(ws, state: dict) -> None:
                 await loop.run_in_executor(None, apply_item, data["history"][0], state)
         elif kind == "clip":
             await loop.run_in_executor(None, apply_item, data, state)
+        elif kind == "error":
+            log(f"[SERVER ERROR] {data.get('message', '')}")
         elif kind == "clear":
             state["text"], state["hash"] = "", ""
 
@@ -238,7 +248,7 @@ async def main() -> None:
     try:
         while not stop.is_set():
             try:
-                async with websockets.connect(ws_url, max_size=4 * 1024 * 1024) as ws:
+                async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, ping_interval=20, ping_timeout=20) as ws:
                     log(f"Connected to room {room}.")
                     tasks = [asyncio.create_task(watch_clipboard(ws, state)), asyncio.create_task(listen_updates(ws, state)), asyncio.create_task(stop.wait())]
                     _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
