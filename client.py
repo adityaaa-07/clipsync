@@ -170,22 +170,26 @@ async def watch_clipboard(ws, state: dict) -> None:
         kind, value, h = await loop.run_in_executor(None, read_clipboard)
         if kind == "empty":
             continue
-        state["seq"] = get_seq()
+        new_seq = get_seq()
         if kind == "image" and h != state["hash"]:
             if not is_send_enabled():
+                state["seq"] = new_seq
                 log("[PAUSED] Send is OFF (skipped image).")
                 continue
-            state["hash"], state["text"] = h, ""
             url = await loop.run_in_executor(None, img_to_url, value)
             await ws.send(json.dumps({"type": "image", "data": url, "name": "screenshot.png"}))
+            state["hash"], state["text"], state["seq"] = h, "", new_seq
             log("[SENT IMAGE] screenshot.png")
         elif kind == "text" and value != state["text"]:
             if not is_send_enabled():
+                state["seq"] = new_seq
                 log("[PAUSED] Send is OFF (skipped text).")
                 continue
-            state["text"], state["hash"] = value, ""
             await ws.send(json.dumps({"type": "clip", "text": value}))
+            state["text"], state["hash"], state["seq"] = value, "", new_seq
             log(f"[SENT TEXT] {value[:60]}")
+        else:
+            state["seq"] = new_seq
 
 
 async def listen_updates(ws, state: dict) -> None:
@@ -248,7 +252,7 @@ async def main() -> None:
     try:
         while not stop.is_set():
             try:
-                async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, ping_interval=20, ping_timeout=20) as ws:
+                async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, ping_interval=30, ping_timeout=60) as ws:
                     log(f"Connected to room {room}.")
                     tasks = [asyncio.create_task(watch_clipboard(ws, state)), asyncio.create_task(listen_updates(ws, state)), asyncio.create_task(stop.wait())]
                     _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

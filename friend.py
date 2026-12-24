@@ -7,7 +7,8 @@ LOG_FILE = Path(tempfile.gettempdir()) / "clipsync_client.log"
 PREFS_FILE = Path(tempfile.gettempdir()) / "clipsync_prefs.json"
 LOCK = threading.Lock()
 def log(msg: str) -> None:
-    print(msg, flush=True) if sys.stdout else LOG_FILE.open("a", encoding="utf-8").write(msg + "\n")
+    if sys.stdout: print(msg, flush=True); return
+    with LOG_FILE.open("a", encoding="utf-8") as f: f.write(msg + "\n")
 def _can_import(mod: str) -> bool:
     try: __import__(mod); return True
     except ImportError: return False
@@ -147,7 +148,7 @@ async def run_sync(ws_url: str, room: str) -> None:
     try:
         while True:
             try:
-                async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, ping_interval=20, ping_timeout=20) as ws:
+                async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, ping_interval=30, ping_timeout=60) as ws:
                     log(f"Connected to {room}")
                     async def watch() -> None:
                         while True:
@@ -156,14 +157,18 @@ async def run_sync(ws_url: str, room: str) -> None:
                             await asyncio.sleep(0.08)
                             ck, cv, ch = await loop.run_in_executor(None, read_clip)
                             if ck == "empty": continue
-                            state["seq"] = get_seq()
+                            new_seq = get_seq()
                             if ck == "image" and ch != state["hash"] and prefs().get("send", True):
-                                state["hash"], state["text"] = ch, ""
                                 url, name = await loop.run_in_executor(None, img_to_url, cv)
                                 await ws.send(json.dumps({"type": "image", "data": url, "name": name}))
+                                state["hash"], state["text"], state["seq"] = ch, "", new_seq
+                                log(f"[SENT IMAGE] {name}")
                             elif ck == "text" and cv != state["text"] and prefs().get("send", True):
-                                state["text"], state["hash"] = cv, ""
                                 await ws.send(json.dumps({"type": "clip", "text": cv}))
+                                state["text"], state["hash"], state["seq"] = cv, "", new_seq
+                                log(f"[SENT TEXT] {cv[:50]}")
+                            else:
+                                state["seq"] = new_seq
                     async def listen() -> None:
                         async for raw in ws:
                             d = json.loads(raw)

@@ -1,7 +1,8 @@
 {
   "functions": {
     "api/index.py": {
-      "includeFiles": "{index.html,friend.py}"
+      "includeFiles": "{index.html,friend.py}",
+      "maxDuration": 300
     }
   }
 }

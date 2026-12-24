@@ -131,7 +131,7 @@
     const MAX_DIM = 1400;
     const SEND_KEY = "clipsync_send_enabled";
     const RECV_KEY = "clipsync_receive_enabled";
-    let lobbyWs = null, roomWs = null, activeRoom = "", activeTab = "all", items = [], retryTimer = null, pingTimer = null, pongTimer = null, pendingQueue = [];
+    let lobbyWs = null, roomWs = null, activeRoom = "", activeTab = "all", items = [], retryTimer = null, pingTimer = null, pongTimer = null, pendingQueue = [], lastMsgAt = 0, retryMs = 1000;
     const isSendOn = () => localStorage.getItem(SEND_KEY) !== "0";
     const isRecvOn = () => localStorage.getItem(RECV_KEY) !== "0";
 
@@ -362,17 +362,22 @@
       pongTimer = null;
     }
 
-    function sendPing() {
+    function sendPing(force = false) {
       if (!activeRoom) return;
       if (!roomWs || roomWs.readyState !== 1) { openRoom(activeRoom); return; }
+      if (roomWs.bufferedAmount > 0) return;
+      if (!force && Date.now() - lastMsgAt < 10000) return;
       try { roomWs.send(JSON.stringify({ type: "ping" })); } catch { openRoom(activeRoom); return; }
       clearTimeout(pongTimer);
-      pongTimer = setTimeout(() => { if (activeRoom) openRoom(activeRoom); }, 4500);
+      pongTimer = setTimeout(() => {
+        if (activeRoom && (!roomWs || roomWs.bufferedAmount === 0)) openRoom(activeRoom);
+      }, 15000);
     }
 
     function startHeartbeat() {
       stopHeartbeat();
-      pingTimer = setInterval(sendPing, 15000);
+      lastMsgAt = Date.now();
+      pingTimer = setInterval(() => sendPing(true), 25000);
     }
 
     function sendText(text) {
@@ -423,14 +428,18 @@
       roomWs = ws;
       ws.onopen = () => {
         if (roomWs !== ws) return;
+        retryMs = 1000;
         $("dot").classList.add("on");
         startHeartbeat();
         flushQueue();
       };
       ws.onmessage = (e) => {
         if (roomWs !== ws) return;
+        lastMsgAt = Date.now();
+        clearTimeout(pongTimer);
+        pongTimer = null;
         const d = JSON.parse(e.data);
-        if (d.type === "pong") { clearTimeout(pongTimer); pongTimer = null; return; }
+        if (d.type === "pong") return;
         if (d.type === "error") { $("roomMsg").textContent = d.message || "Server rejected message."; return; }
         if (d.type === "init") {
           items = isRecvOn() ? (d.history || []) : [];
@@ -458,7 +467,11 @@
         roomWs = null;
         stopHeartbeat();
         $("dot").classList.remove("on");
-        if (activeRoom === code) retryTimer = setTimeout(() => openRoom(code), 1500);
+        if (activeRoom === code) {
+          const wait = retryMs;
+          retryMs = Math.min(retryMs * 2, 5000);
+          retryTimer = setTimeout(() => openRoom(code), wait);
+        }
       };
     }
 
