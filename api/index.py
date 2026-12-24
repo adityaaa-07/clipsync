@@ -22,11 +22,11 @@ MAX_IMAGE_LEN = 3_500_000
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    return response
+    res = await call_next(request)
+    res.headers["X-Content-Type-Options"] = "nosniff"
+    res.headers["X-Frame-Options"] = "DENY"
+    res.headers["Referrer-Policy"] = "no-referrer"
+    return res
 
 
 def clean_code(raw: str) -> str:
@@ -41,10 +41,8 @@ def generate_code() -> str:
 
 
 def classify_text(text: str) -> str:
-    stripped = text.strip()
-    if "\n" not in stripped and URL_RE.match(stripped):
-        return "url"
-    return "text"
+    s = text.strip()
+    return "url" if "\n" not in s and URL_RE.match(s) else "text"
 
 
 def parse_message(raw: str) -> dict | None:
@@ -52,19 +50,15 @@ def parse_message(raw: str) -> dict | None:
         data = json.loads(raw)
         if not isinstance(data, dict):
             return None
-        msg_type = data.get("type")
-        if msg_type == "clear":
+        kind = data.get("type")
+        if kind == "clear":
             return {"action": "clear"}
-        if msg_type == "image":
-            img_data = data.get("data", "")
-            if isinstance(img_data, str) and img_data.startswith("data:image/") and len(img_data) <= MAX_IMAGE_LEN:
-                name = str(data.get("name") or "photo.png")[:80]
-                return {"action": "add", "kind": "image", "data": img_data, "name": name}
-            return None
-        if msg_type in ("clip", "update"):
-            text = str(data.get("text", ""))
-            if not text:
-                return None
+        if kind == "image":
+            img = data.get("data", "")
+            if isinstance(img, str) and img.startswith("data:image/") and len(img) <= MAX_IMAGE_LEN:
+                return {"action": "add", "kind": "image", "data": img, "name": str(data.get("name") or "photo.png")[:80]}
+        elif kind in ("clip", "update") and data.get("text"):
+            text = str(data["text"])
             return {"action": "add", "kind": classify_text(text), "text": text}
     except json.JSONDecodeError:
         pass
@@ -129,17 +123,8 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
     created = code not in ROOMS
     room = ROOMS.setdefault(code, {"history": [], "clients": set()})
     room["clients"].add(ws)
-    init_payload = {
-        "type": "init",
-        "history": room["history"],
-        "count": len(ROOMS),
-        "devices": len(room["clients"]),
-    }
-    await ws.send_text(json.dumps(init_payload))
-    if created:
-        await broadcast_stats()
-    else:
-        await send_all(room["clients"], json.dumps({"type": "presence", "devices": len(room["clients"])}), ws)
+    await ws.send_text(json.dumps({"type": "init", "history": room["history"], "count": len(ROOMS), "devices": len(room["clients"])}))
+    await (broadcast_stats() if created else send_all(room["clients"], json.dumps({"type": "presence", "devices": len(room["clients"])}), ws))
     try:
         while True:
             parsed = parse_message(await ws.receive_text())
@@ -168,6 +153,4 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
 
 @app.get("/{room_code}")
 def serve_room(room_code: str) -> Response:
-    if not ROOM_RE.match(room_code) or room_code.lower() in RESERVED:
-        return Response(status_code=404)
-    return FileResponse(INDEX_FILE)
+    return Response(status_code=404) if (not ROOM_RE.match(room_code) or room_code.lower() in RESERVED) else FileResponse(INDEX_FILE)
