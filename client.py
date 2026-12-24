@@ -1,4 +1,5 @@
-import asyncio, base64, ctypes, hashlib, io, json, sys, threading
+import asyncio, base64, ctypes, hashlib, io, json, os, signal, sys, tempfile, threading
+from pathlib import Path
 from urllib.parse import urlparse
 import pyperclip, websockets
 
@@ -13,10 +14,41 @@ except ImportError:
 
 LOCK = threading.Lock()
 MAX_DIM = 1400
+PID_FILE = Path(tempfile.gettempdir()) / "clipsync_client.pid"
+LOG_FILE = Path(tempfile.gettempdir()) / "clipsync_client.log"
+
+
+def log(msg: str) -> None:
+    if sys.stdout is not None:
+        print(msg, flush=True)
+    else:
+        try:
+            with LOG_FILE.open("a", encoding="utf-8") as f:
+                f.write(msg + "\n")
+        except Exception:
+            pass
+
+
+def stop_previous() -> None:
+    if not PID_FILE.exists():
+        return
+    try:
+        old_pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+        if old_pid != os.getpid():
+            os.kill(old_pid, signal.SIGTERM)
+    except Exception:
+        pass
 
 
 def parse_target(raw_url: str, raw_room: str = "") -> tuple[str, str]:
-    value = raw_url.strip() if "://" in raw_url else "https://" + raw_url.strip()
+    value = raw_url.strip()
+    if value.lower().startswith("clipsync://"):
+        rest = value[len("clipsync://"):].strip("/")
+        if rest.lower() == "stop":
+            return "stop", ""
+        value = "https://" + rest
+    elif "://" not in value:
+        value = "https://" + value
     parsed = urlparse(value)
     scheme = "ws" if parsed.scheme == "http" else "wss"
     path_room = parsed.path.strip("/").split("/")[0] if parsed.path.strip("/") else ""
@@ -45,12 +77,6 @@ def img_to_url(img) -> str:
     buf = io.BytesIO()
     rgb.save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-
-
-def url_to_img(data_url: str):
-    img = Image.open(io.BytesIO(base64.b64decode(data_url.split(",", 1)[1])))
-    img.load()
-    return img
 
 
 def read_clipboard() -> tuple[str, object, str]:
@@ -87,14 +113,15 @@ def apply_item(item: dict, state: dict) -> None:
     try:
         if item.get("kind") == "image":
             if not (Image and win32clipboard):
-                return print("[IMAGE] Install Pillow and pywin32 for PC image copy.", flush=True)
-            img = url_to_img(item["data"])
+                return
+            img = Image.open(io.BytesIO(base64.b64decode(item["data"].split(",", 1)[1])))
+            img.load()
             h = img_hash(img)
             if h == state["hash"]:
                 return
             write_image(img)
             state["hash"], state["text"], state["seq"] = h, "", get_seq()
-            print(f"[COPIED IMAGE] {item.get('name', 'photo.png')}", flush=True)
+            log(f"[COPIED IMAGE] {item.get('name', 'photo.png')}")
         else:
             text = norm(str(item.get("text", "")))
             if not text or text == state["text"]:
@@ -102,9 +129,9 @@ def apply_item(item: dict, state: dict) -> None:
             with LOCK:
                 pyperclip.copy(text)
             state["text"], state["hash"], state["seq"] = text, "", get_seq()
-            print(f"[COPIED TEXT] {text[:60]}", flush=True)
+            log(f"[COPIED TEXT] {text[:60]}")
     except Exception as exc:
-        print(f"[CLIPBOARD ERROR] {exc}", flush=True)
+        log(f"[CLIPBOARD ERROR] {exc}")
 
 
 async def watch_clipboard(ws, state: dict) -> None:
@@ -123,11 +150,11 @@ async def watch_clipboard(ws, state: dict) -> None:
             state["hash"], state["text"] = h, ""
             url = await loop.run_in_executor(None, img_to_url, value)
             await ws.send(json.dumps({"type": "image", "data": url, "name": "screenshot.png"}))
-            print("[SENT IMAGE] screenshot.png", flush=True)
+            log("[SENT IMAGE] screenshot.png")
         elif kind == "text" and value != state["text"]:
             state["text"], state["hash"] = value, ""
             await ws.send(json.dumps({"type": "clip", "text": value}))
-            print(f"[SENT TEXT] {value[:60]}", flush=True)
+            log(f"[SENT TEXT] {value[:60]}")
 
 
 async def listen_updates(ws, state: dict) -> None:
@@ -136,53 +163,67 @@ async def listen_updates(ws, state: dict) -> None:
         data = json.loads(raw)
         kind = data.get("type")
         if kind in ("init", "presence"):
-            print(f"[ROOM] Devices online: {data.get('devices', 1)}", flush=True)
+            log(f"[ROOM] Devices online: {data.get('devices', 1)}")
             if kind == "init" and data.get("history"):
                 await loop.run_in_executor(None, apply_item, data["history"][0], state)
         elif kind == "clip":
             await loop.run_in_executor(None, apply_item, data, state)
         elif kind == "clear":
             state["text"], state["hash"] = "", ""
-            print("[ROOM] Cleared", flush=True)
 
 
 def start_logout(loop: asyncio.AbstractEventLoop, stop: asyncio.Event) -> None:
+    if sys.stdin is None:
+        return
     def reader() -> None:
         while not stop.is_set():
             try:
                 if input().strip().lower() == "logout":
                     loop.call_soon_threadsafe(stop.set)
                     return
-            except EOFError:
+            except Exception:
                 return
     threading.Thread(target=reader, daemon=True).start()
 
 
 async def main() -> None:
-    raw_url = sys.argv[1] if len(sys.argv) > 1 else input("Site URL (or full room URL): ")
+    raw_url = sys.argv[1] if len(sys.argv) > 1 else (input("Site URL: ") if sys.stdin else "")
+    if not raw_url:
+        return
     ws_url, room = parse_target(raw_url, sys.argv[2] if len(sys.argv) > 2 else "")
+    stop_previous()
+    if ws_url == "stop":
+        PID_FILE.unlink(missing_ok=True)
+        return log("Stopped ClipSync PC client.")
     if not room:
+        if sys.stdin is None:
+            return log("No room code provided.")
         ws_url, room = parse_target(raw_url, input("Room code: "))
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
     kind, value, h = read_clipboard()
     state = {"seq": get_seq(), "text": value if kind == "text" else "", "hash": h if kind == "image" else ""}
     stop = asyncio.Event()
     start_logout(asyncio.get_running_loop(), stop)
-    print(f"Connecting to {ws_url}", flush=True)
-    while not stop.is_set():
-        try:
-            async with websockets.connect(ws_url, max_size=4 * 1024 * 1024) as ws:
-                print(f"Connected to room {room}. Type 'logout' to leave.", flush=True)
-                tasks = [asyncio.create_task(watch_clipboard(ws, state)), asyncio.create_task(listen_updates(ws, state)), asyncio.create_task(stop.wait())]
-                _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                if stop.is_set():
-                    await ws.close()
-                for t in pending:
-                    t.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-        except Exception as exc:
-            if not stop.is_set():
-                print(f"[RECONNECT] {exc}", flush=True)
-                await asyncio.sleep(2)
+    log(f"Connecting to {ws_url}")
+    try:
+        while not stop.is_set():
+            try:
+                async with websockets.connect(ws_url, max_size=4 * 1024 * 1024) as ws:
+                    log(f"Connected to room {room}.")
+                    tasks = [asyncio.create_task(watch_clipboard(ws, state)), asyncio.create_task(listen_updates(ws, state)), asyncio.create_task(stop.wait())]
+                    _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    if stop.is_set():
+                        await ws.close()
+                    for t in pending:
+                        t.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+            except Exception as exc:
+                if not stop.is_set():
+                    log(f"[RECONNECT] {exc}")
+                    await asyncio.sleep(2)
+    finally:
+        if PID_FILE.exists() and PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            PID_FILE.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

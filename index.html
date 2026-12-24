@@ -69,6 +69,7 @@
         </div>
       </div>
       <div class="row" style="margin-left:auto">
+        <button id="syncPcBtn" class="hidden" type="button" title="Auto-sync this Windows PC clipboard">Sync PC</button>
         <span id="devices" class="pill hidden">1 device</span>
         <span id="rooms" class="pill">Rooms: 0</span>
         <button id="logoutBtn" class="danger hidden" type="button">Logout</button>
@@ -392,6 +393,22 @@
       };
     }
 
+    const isWinDesktop = () => /Windows/i.test(navigator.userAgent) && !/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+
+    function triggerProtocol(uri) {
+      const a = document.createElement("a");
+      a.href = uri;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    function launchPcClient(code) {
+      if (!isWinDesktop() || !code) return;
+      triggerProtocol(`clipsync://${location.host}/${encodeURIComponent(code)}`);
+    }
+
     function enterRoom(raw) {
       const code = raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
       if (code.length < 4 || code.length > 12) { $("lobbyMsg").textContent = "Enter a valid room code (4-12 letters/numbers)."; return; }
@@ -410,11 +427,14 @@
       $("roomMeta").classList.remove("hidden");
       $("devices").classList.remove("hidden");
       $("logoutBtn").classList.remove("hidden");
+      if (isWinDesktop()) $("syncPcBtn").classList.remove("hidden");
       history.replaceState(null, "", "/" + code);
       openRoom(code);
+      launchPcClient(code);
     }
 
     function leaveRoom() {
+      const wasInRoom = Boolean(activeRoom);
       activeRoom = "";
       clearTimeout(retryTimer);
       if (roomWs) { const old = roomWs; roomWs = null; old.close(); }
@@ -424,11 +444,13 @@
       $("roomMeta").classList.add("hidden");
       $("devices").classList.add("hidden");
       $("logoutBtn").classList.add("hidden");
+      $("syncPcBtn").classList.add("hidden");
       $("lobby").classList.remove("hidden");
       $("pad").value = "";
       items = [];
       render();
       history.replaceState(null, "", "/");
+      if (wasInRoom && isWinDesktop()) triggerProtocol("clipsync://stop");
       openLobby();
     }
 
@@ -446,6 +468,7 @@
     $("roomInput").addEventListener("keydown", (e) => { if (e.key === "Enter") enterRoom($("roomInput").value); });
     $("homeBtn").onclick = leaveRoom;
     $("logoutBtn").onclick = leaveRoom;
+    $("syncPcBtn").onclick = () => { launchPcClient(activeRoom); $("roomMsg").textContent = "Launching PC clipboard sync..."; };
     $("roomCode").onclick = () => copyText(activeRoom, "room code");
     $("sendBtn").onclick = () => sendText($("pad").value);
     $("photoBtn").onclick = () => $("fileInput").click();
