@@ -82,6 +82,10 @@ async def broadcast_stats() -> None:
         await send_all(room["clients"], payload)
 
 
+def presence_payload(room: dict) -> str:
+    return json.dumps({"type": "presence", "devices": len(room["clients"]), "pcs": len(room["pcs"])})
+
+
 @app.get("/")
 def serve_home() -> FileResponse:
     return FileResponse(INDEX_FILE)
@@ -95,7 +99,7 @@ def serve_favicon() -> Response:
 @app.get("/api/rooms/new")
 async def create_room() -> dict[str, str]:
     code = generate_code()
-    ROOMS[code] = {"history": [], "clients": set()}
+    ROOMS[code] = {"history": [], "clients": set(), "pcs": set()}
     await broadcast_stats()
     return {"room_code": code}
 
@@ -114,16 +118,32 @@ def download_setup(request: Request, room: str = "") -> Response:
     if proto not in ("http", "https") or not re.match(r"^[A-Za-z0-9.:-]+$", host):
         return Response(status_code=400)
     code = clean_code(room)
-    launch = f'start "" "clipsync://{host}/{code}"' if ROOM_RE.match(code) else ""
-    script = "\r\n".join([
+    target = f"clipsync://{host}/{code}" if ROOM_RE.match(code) else ""
+    lines = [
         "@echo off",
-        'mkdir "%LOCALAPPDATA%\\ClipSync" >nul 2>&1',
-        f'curl -sSL "{proto}://{host}/api/friend.py" -o "%LOCALAPPDATA%\\ClipSync\\friend.py"',
-        'python "%LOCALAPPDATA%\\ClipSync\\friend.py"',
-        launch,
+        "title ClipSync PC Setup",
+        'set "PY=python"',
+        "python --version >nul 2>&1 || set \"PY=py -3\"",
+        "%PY% --version >nul 2>&1 || (echo ERROR: Install Python from https://python.org/downloads/ first! & pause & exit /b 1)",
+        'set "DIR=%LOCALAPPDATA%\\ClipSync"',
+        'mkdir "%DIR%" >nul 2>&1',
+        "echo Downloading ClipSync helper...",
+        f'curl -fL "{proto}://{host}/api/friend.py" -o "%DIR%\\friend.py" || (echo ERROR: Download failed! & pause & exit /b 1)',
+        "echo Setting up packages and protocol...",
+        '%PY% "%DIR%\\friend.py" --setup || (echo ERROR: Setup failed! & pause & exit /b 1)',
+    ]
+    if target:
+        lines.append(f'%PY% "%DIR%\\friend.py" --launch "{target}"')
+    lines.extend([
+        "echo.",
+        "echo DONE! ClipSync PC auto-sync is installed and running.",
         "pause",
     ])
-    return Response(content=script, media_type="application/octet-stream", headers={"Content-Disposition": 'attachment; filename="ClipSync-Setup.bat"'})
+    return Response(
+        content="\r\n".join(lines),
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": 'attachment; filename="ClipSync-Setup.bat"'},
+    )
 
 
 @app.websocket("/ws/lobby")
@@ -133,7 +153,9 @@ async def ws_lobby(ws: WebSocket) -> None:
     try:
         await ws.send_text(json.dumps({"type": "stats", "count": len(ROOMS)}))
         while True:
-            await ws.receive_text()
+            raw = await ws.receive_text()
+            if '"ping"' in raw:
+                await ws.send_text(json.dumps({"type": "pong"}))
     except WebSocketDisconnect:
         pass
     finally:
@@ -147,22 +169,37 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
         await ws.close(code=1008)
         return
     await ws.accept()
+    is_pc = ws.query_params.get("role") == "pc"
     created = code not in ROOMS
-    room = ROOMS.setdefault(code, {"history": [], "clients": set()})
+    room = ROOMS.setdefault(code, {"history": [], "clients": set(), "pcs": set()})
+    room.setdefault("pcs", set())
     room["clients"].add(ws)
-    await ws.send_text(json.dumps({"type": "init", "history": room["history"], "count": len(ROOMS), "devices": len(room["clients"])}))
-    await (broadcast_stats() if created else send_all(room["clients"], json.dumps({"type": "presence", "devices": len(room["clients"])}), ws))
+    if is_pc:
+        room["pcs"].add(ws)
+    init_msg = {
+        "type": "init",
+        "history": room["history"],
+        "count": len(ROOMS),
+        "devices": len(room["clients"]),
+        "pcs": len(room["pcs"]),
+    }
+    await ws.send_text(json.dumps(init_msg))
+    if created:
+        await broadcast_stats()
+    else:
+        await send_all(room["clients"], presence_payload(room), ws)
     try:
         while True:
             raw = await ws.receive_text()
             try:
                 peek = json.loads(raw)
-                if isinstance(peek, dict) and peek.get("type") == "ping":
-                    await ws.send_text(json.dumps({"type": "pong"}))
-                    continue
-                if isinstance(peek, dict) and peek.get("type") == "image" and len(str(peek.get("data", ""))) > MAX_IMAGE_LEN:
-                    await ws.send_text(json.dumps({"type": "error", "message": "Image too large (max ~2.5 MB)."}))
-                    continue
+                if isinstance(peek, dict):
+                    if peek.get("type") == "ping":
+                        await ws.send_text(json.dumps({"type": "pong"}))
+                        continue
+                    if peek.get("type") == "image" and len(str(peek.get("data", ""))) > MAX_IMAGE_LEN:
+                        await ws.send_text(json.dumps({"type": "error", "message": "Image too large (max ~2.5 MB)."}))
+                        continue
             except json.JSONDecodeError:
                 pass
             parsed = parse_message(raw)
@@ -182,11 +219,12 @@ async def ws_room(ws: WebSocket, room_code: str) -> None:
         pass
     finally:
         room["clients"].discard(ws)
+        room["pcs"].discard(ws)
         if not room["clients"] and code in ROOMS:
             del ROOMS[code]
             await broadcast_stats()
         elif code in ROOMS:
-            await send_all(room["clients"], json.dumps({"type": "presence", "devices": len(room["clients"])}))
+            await send_all(room["clients"], presence_payload(room))
 
 
 @app.get("/{room_code}")

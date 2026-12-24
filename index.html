@@ -22,6 +22,8 @@
     .danger { background: #dc2626; }
     .icon { width: 38px; height: 38px; padding: 0; }
     .pill { background: #1e293b; border: 1px solid #334155; padding: 6px 11px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+    .pill.on { background: #14532d; border-color: #16a34a; color: #86efac; }
+    .subtle-link { background: transparent; color: #94a3b8; font-size: 12px; padding: 4px 6px; text-decoration: underline; }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: #ef4444; display: inline-block; }
     .dot.on { background: #22c55e; }
     .code-btn { background: #0f172a; border: 1px solid #475569; font-family: ui-monospace, monospace; font-size: 17px; letter-spacing: 0.1em; padding: 6px 11px; }
@@ -75,6 +77,7 @@
       <div class="row" style="margin-left:auto">
         <a id="setupPcBtn" class="btn hidden" title="1-time Windows auto-sync installer">Setup PC</a>
         <button id="syncPcBtn" class="hidden" type="button" title="Auto-sync this Windows PC clipboard">Sync PC</button>
+        <span id="pcStatus" class="pill hidden">PC Sync: OFF</span>
         <span id="devices" class="pill hidden">1 device</span>
         <span id="rooms" class="pill">Rooms: 0</span>
         <button id="logoutBtn" class="danger hidden" type="button">Logout</button>
@@ -131,9 +134,21 @@
     const MAX_DIM = 1400;
     const SEND_KEY = "clipsync_send_enabled";
     const RECV_KEY = "clipsync_receive_enabled";
-    let lobbyWs = null, roomWs = null, activeRoom = "", activeTab = "all", items = [], retryTimer = null, pingTimer = null, pongTimer = null, pendingQueue = [], lastMsgAt = 0, retryMs = 1000;
+    const SETUP_KEY = "clipsync_setup_done";
+    let lobbyWs = null, lobbyPing = null, roomWs = null, activeRoom = "", activeTab = "all", items = [], retryTimer = null, pingTimer = null, pongTimer = null, pendingQueue = [], lastMsgAt = 0, retryMs = 1000;
     const isSendOn = () => localStorage.getItem(SEND_KEY) !== "0";
     const isRecvOn = () => localStorage.getItem(RECV_KEY) !== "0";
+    const isSetupDone = () => localStorage.getItem(SETUP_KEY) === "1";
+
+    function updatePcBadge(pcs) {
+      const el = $("pcStatus");
+      el.textContent = pcs > 0 ? `PC Sync: ON (${pcs})` : "PC Sync: OFF";
+      el.className = pcs > 0 ? "pill on" : "pill";
+      if (pcs > 0 && isWinDesktop()) {
+        localStorage.setItem(SETUP_KEY, "1");
+        $("setupPcBtn").classList.add("hidden");
+      }
+    }
 
     function updateToggles() {
       const sOn = isSendOn();
@@ -412,12 +427,19 @@
       if (lobbyWs) return;
       const ws = new WebSocket(`${proto}//${location.host}/ws/lobby`);
       lobbyWs = ws;
+      ws.onopen = () => {
+        clearInterval(lobbyPing);
+        lobbyPing = setInterval(() => { if (lobbyWs === ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "ping" })); }, 25000);
+      };
       ws.onmessage = (e) => {
         if (lobbyWs !== ws) return;
         const d = JSON.parse(e.data);
         if (d.type === "stats") $("rooms").textContent = `Rooms: ${d.count}`;
       };
-      ws.onclose = () => { if (lobbyWs === ws) lobbyWs = null; if (!activeRoom) retryTimer = setTimeout(openLobby, 2000); };
+      ws.onclose = () => {
+        if (lobbyWs === ws) { clearInterval(lobbyPing); lobbyWs = null; }
+        if (!activeRoom) retryTimer = setTimeout(openLobby, 2000);
+      };
     }
 
     function openRoom(code) {
@@ -445,11 +467,13 @@
           items = isRecvOn() ? (d.history || []) : [];
           $("rooms").textContent = `Rooms: ${d.count}`;
           setDevices(d.devices || 1);
+          updatePcBadge(d.pcs || 0);
           render();
         } else if (d.type === "stats") {
           $("rooms").textContent = `Rooms: ${d.count}`;
         } else if (d.type === "presence") {
           setDevices(d.devices || 1);
+          updatePcBadge(d.pcs || 0);
         } else if (d.type === "clip") {
           if (!isRecvOn()) { $("roomMsg").textContent = "Incoming clip ignored (Receive is OFF for this device)."; return; }
           addItem(d);
@@ -508,15 +532,17 @@
       $("homeBtn").classList.remove("hidden");
       $("roomMeta").classList.remove("hidden");
       $("devices").classList.remove("hidden");
+      $("pcStatus").classList.remove("hidden");
       $("logoutBtn").classList.remove("hidden");
       if (isWinDesktop()) {
         $("setupPcBtn").href = `/api/setup.bat?room=${encodeURIComponent(code)}`;
-        $("setupPcBtn").classList.remove("hidden");
+        if (!isSetupDone()) $("setupPcBtn").classList.remove("hidden");
+        else $("setupPcBtn").classList.add("hidden");
         $("syncPcBtn").classList.remove("hidden");
       }
       history.replaceState(null, "", "/" + code);
       openRoom(code);
-      launchPcClient(code);
+      if (isSetupDone()) launchPcClient(code);
     }
 
     function leaveRoom() {
@@ -531,6 +557,7 @@
       $("homeBtn").classList.add("hidden");
       $("roomMeta").classList.add("hidden");
       $("devices").classList.add("hidden");
+      $("pcStatus").classList.add("hidden");
       $("logoutBtn").classList.add("hidden");
       $("setupPcBtn").classList.add("hidden");
       $("syncPcBtn").classList.add("hidden");
@@ -557,6 +584,11 @@
     $("roomInput").addEventListener("keydown", (e) => { if (e.key === "Enter") enterRoom($("roomInput").value); });
     $("homeBtn").onclick = leaveRoom;
     $("logoutBtn").onclick = leaveRoom;
+    $("setupPcBtn").onclick = () => {
+      localStorage.setItem(SETUP_KEY, "1");
+      setTimeout(() => $("setupPcBtn").classList.add("hidden"), 400);
+      $("roomMsg").textContent = "Run ClipSync-Setup.bat once — it installs and starts auto-sync immediately.";
+    };
     $("syncPcBtn").onclick = () => { launchPcClient(activeRoom); $("roomMsg").textContent = "Launching PC clipboard sync..."; };
     $("sendToggle").onclick = () => {
       const next = !isSendOn();

@@ -62,7 +62,7 @@ def parse_target(raw_url: str, raw_room: str = "") -> tuple[str, str]:
     scheme = "ws" if parsed.scheme == "http" else "wss"
     path_room = parsed.path.strip("/").split("/")[0] if parsed.path.strip("/") else ""
     room = "".join(ch for ch in (raw_room or path_room).upper() if ch.isalnum())
-    return f"{scheme}://{parsed.netloc}/ws/room/{room}", room
+    return f"{scheme}://{parsed.netloc}/ws/room/{room}?role=pc", room
 
 
 def apply_prefs_uri(rest: str) -> None:
@@ -254,7 +254,11 @@ async def main() -> None:
             try:
                 async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, ping_interval=30, ping_timeout=60) as ws:
                     log(f"Connected to room {room}.")
-                    tasks = [asyncio.create_task(watch_clipboard(ws, state)), asyncio.create_task(listen_updates(ws, state)), asyncio.create_task(stop.wait())]
+                    async def heartbeat() -> None:
+                        while True:
+                            await asyncio.sleep(20)
+                            await ws.send(json.dumps({"type": "ping"}))
+                    tasks = [asyncio.create_task(heartbeat()), asyncio.create_task(watch_clipboard(ws, state)), asyncio.create_task(listen_updates(ws, state)), asyncio.create_task(stop.wait())]
                     _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     if stop.is_set():
                         await ws.close()
