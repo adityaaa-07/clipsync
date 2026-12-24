@@ -3,5 +3,8 @@
     "api/index.py": {
       "includeFiles": "index.html"
     }
-  }
+  },
+  "routes": [
+    { "src": "/(.*)", "dest": "api/index.py" }
+  ]
 }
