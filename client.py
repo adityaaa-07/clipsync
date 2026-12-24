@@ -164,18 +164,18 @@ async def watch_clipboard(ws, state: dict) -> None:
             continue
         state["seq"] = get_seq()
         if kind == "image" and h != state["hash"]:
-            state["hash"], state["text"] = h, ""
             if not is_send_enabled():
                 log("[PAUSED] Send is OFF (skipped image).")
                 continue
+            state["hash"], state["text"] = h, ""
             url = await loop.run_in_executor(None, img_to_url, value)
             await ws.send(json.dumps({"type": "image", "data": url, "name": "screenshot.png"}))
             log("[SENT IMAGE] screenshot.png")
         elif kind == "text" and value != state["text"]:
-            state["text"], state["hash"] = value, ""
             if not is_send_enabled():
                 log("[PAUSED] Send is OFF (skipped text).")
                 continue
+            state["text"], state["hash"] = value, ""
             await ws.send(json.dumps({"type": "clip", "text": value}))
             log(f"[SENT TEXT] {value[:60]}")
 
