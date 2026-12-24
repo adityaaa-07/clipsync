@@ -29,6 +29,10 @@
     .composer.drag { border-color: #3b82f6; background: #172554; }
     .actions { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
     .toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #cbd5e1; cursor: pointer; }
+    .switch-on { background: #16a34a; color: #fff; }
+    .switch-off { background: #dc2626; color: #fff; }
+    .switches { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .switches button { font-size: 13px; padding: 7px 12px; }
     .msg { color: #94a3b8; font-size: 13px; min-height: 18px; margin: 8px 0 0; }
     .err { color: #fca5a5; }
     .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
@@ -88,6 +92,10 @@
     </section>
 
     <section id="room" class="card hidden">
+      <div class="switches" aria-label="Device sync toggles">
+        <button id="sendToggle" class="switch-on" type="button" title="Toggle sending copied messages from this device only">Send: ON</button>
+        <button id="recvToggle" class="switch-on" type="button" title="Toggle receiving copied messages on this device only">Receive: ON</button>
+      </div>
       <div id="composer" class="composer">
         <textarea id="pad" placeholder="Paste text, a URL, or an image here..."></textarea>
         <input id="fileInput" type="file" accept="image/*" hidden />
@@ -120,7 +128,20 @@
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const URL_RE = /^(https?:\/\/\S+|www\.\S+\.\S+)$/i;
     const MAX_DIM = 1400;
+    const SEND_KEY = "clipsync_send_enabled";
+    const RECV_KEY = "clipsync_receive_enabled";
     let lobbyWs = null, roomWs = null, activeRoom = "", activeTab = "all", items = [], retryTimer = null;
+    const isSendOn = () => localStorage.getItem(SEND_KEY) !== "0";
+    const isRecvOn = () => localStorage.getItem(RECV_KEY) !== "0";
+
+    function updateToggles() {
+      const sOn = isSendOn();
+      const rOn = isRecvOn();
+      $("sendToggle").textContent = `Send: ${sOn ? "ON" : "OFF"}`;
+      $("sendToggle").className = sOn ? "switch-on" : "switch-off";
+      $("recvToggle").textContent = `Receive: ${rOn ? "ON" : "OFF"}`;
+      $("recvToggle").className = rOn ? "switch-on" : "switch-off";
+    }
 
     const classify = (text) => (!text.trim().includes("\n") && URL_RE.test(text.trim()) ? "url" : "text");
     const hrefOf = (url) => (/^https?:\/\//i.test(url.trim()) ? url.trim() : "https://" + url.trim());
@@ -317,6 +338,7 @@
     }
 
     function sendText(text) {
+      if (!isSendOn()) { $("roomMsg").textContent = "Sending is OFF for this device."; return; }
       if (!text) { $("roomMsg").textContent = "Paste or type text first."; return; }
       if (!roomWs || roomWs.readyState !== 1) { $("roomMsg").textContent = "Reconnecting..."; return; }
       const kind = classify(text);
@@ -327,6 +349,7 @@
     }
 
     async function sendImage(file) {
+      if (!isSendOn()) { $("roomMsg").textContent = "Sending is OFF for this device."; return; }
       if (!file || !file.type.startsWith("image/")) { $("roomMsg").textContent = "Select an image file."; return; }
       if (!roomWs || roomWs.readyState !== 1) { $("roomMsg").textContent = "Reconnecting..."; return; }
       try {
@@ -366,7 +389,7 @@
         if (roomWs !== ws) return;
         const d = JSON.parse(e.data);
         if (d.type === "init") {
-          items = d.history || [];
+          items = isRecvOn() ? (d.history || []) : [];
           $("rooms").textContent = `Rooms: ${d.count}`;
           setDevices(d.devices || 1);
           render();
@@ -375,6 +398,7 @@
         } else if (d.type === "presence") {
           setDevices(d.devices || 1);
         } else if (d.type === "clip") {
+          if (!isRecvOn()) { $("roomMsg").textContent = "Incoming clip ignored (Receive is OFF for this device)."; return; }
           addItem(d);
           $("roomMsg").textContent = `Received ${d.kind === "image" ? "photo" : d.kind} at ${d.time}.`;
         } else if (d.type === "clear") {
@@ -469,6 +493,21 @@
     $("homeBtn").onclick = leaveRoom;
     $("logoutBtn").onclick = leaveRoom;
     $("syncPcBtn").onclick = () => { launchPcClient(activeRoom); $("roomMsg").textContent = "Launching PC clipboard sync..."; };
+    $("sendToggle").onclick = () => {
+      const next = !isSendOn();
+      localStorage.setItem(SEND_KEY, next ? "1" : "0");
+      updateToggles();
+      if (isWinDesktop()) triggerProtocol(`clipsync://prefs?send=${next ? 1 : 0}&recv=${isRecvOn() ? 1 : 0}`);
+      $("roomMsg").textContent = next ? "Sending turned ON for this device." : "Sending turned OFF for this device only.";
+    };
+    $("recvToggle").onclick = () => {
+      const next = !isRecvOn();
+      localStorage.setItem(RECV_KEY, next ? "1" : "0");
+      updateToggles();
+      if (isWinDesktop()) triggerProtocol(`clipsync://prefs?send=${isSendOn() ? 1 : 0}&recv=${next ? 1 : 0}`);
+      $("roomMsg").textContent = next ? "Receiving turned ON for this device." : "Receiving turned OFF for this device only.";
+    };
+    updateToggles();
     $("roomCode").onclick = () => copyText(activeRoom, "room code");
     $("sendBtn").onclick = () => sendText($("pad").value);
     $("photoBtn").onclick = () => $("fileInput").click();

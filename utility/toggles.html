@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClipSync Device Toggles</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; min-height: 100dvh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .panel { width: 100%; max-width: 460px; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 20px; }
+    h2 { margin: 0 0 6px; font-size: 20px; }
+    .sub { margin: 0 0 18px; font-size: 13px; color: #94a3b8; line-height: 1.45; }
+    .opt { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; }
+    .title { font-weight: 600; font-size: 15px; }
+    .desc { font-size: 12px; color: #94a3b8; margin-top: 3px; }
+    .btn { border: none; border-radius: 999px; padding: 8px 16px; font-weight: 700; font-size: 13px; cursor: pointer; min-width: 78px; color: #fff; }
+    .on { background: #16a34a; }
+    .off { background: #dc2626; }
+    .note { margin: 12px 0 0; font-size: 12px; color: #94a3b8; min-height: 16px; }
+  </style>
+</head>
+<body>
+  <section class="panel">
+    <h2>Device Sync Controls</h2>
+    <p class="sub">These switches apply only to <strong>your device</strong>. Other people in the room stay unaffected.</p>
+
+    <div class="opt">
+      <div>
+        <div class="title">Send My Copies</div>
+        <div class="desc">Share what you copy or paste with the room.</div>
+      </div>
+      <button id="sendToggle" class="btn on" type="button">ON</button>
+    </div>
+
+    <div class="opt">
+      <div>
+        <div class="title">Receive Copies</div>
+        <div class="desc">Accept incoming clips from other devices.</div>
+      </div>
+      <button id="recvToggle" class="btn on" type="button">ON</button>
+    </div>
+
+    <p id="statusNote" class="note"></p>
+  </section>
+
+  <script>
+    const SEND_KEY = "clipsync_send_enabled";
+    const RECV_KEY = "clipsync_receive_enabled";
+    const isWinDesktop = () => /Windows/i.test(navigator.userAgent) && !/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+    const readPref = (key) => localStorage.getItem(key) !== "0";
+
+    function syncPcPrefs(sendOn, recvOn) {
+      if (!isWinDesktop()) return;
+      const a = document.createElement("a");
+      a.href = `clipsync://prefs?send=${sendOn ? 1 : 0}&recv=${recvOn ? 1 : 0}`;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    function render() {
+      const sendOn = readPref(SEND_KEY);
+      const recvOn = readPref(RECV_KEY);
+      const sBtn = document.getElementById("sendToggle");
+      const rBtn = document.getElementById("recvToggle");
+      sBtn.textContent = sendOn ? "ON" : "OFF";
+      sBtn.className = `btn ${sendOn ? "on" : "off"}`;
+      rBtn.textContent = recvOn ? "ON" : "OFF";
+      rBtn.className = `btn ${recvOn ? "on" : "off"}`;
+      document.getElementById("statusNote").textContent =
+        `This device: Send ${sendOn ? "ON" : "OFF"} | Receive ${recvOn ? "ON" : "OFF"}`;
+    }
+
+    document.getElementById("sendToggle").onclick = () => {
+      const next = !readPref(SEND_KEY);
+      localStorage.setItem(SEND_KEY, next ? "1" : "0");
+      syncPcPrefs(next, readPref(RECV_KEY));
+      render();
+    };
+
+    document.getElementById("recvToggle").onclick = () => {
+      const next = !readPref(RECV_KEY);
+      localStorage.setItem(RECV_KEY, next ? "1" : "0");
+      syncPcPrefs(readPref(SEND_KEY), next);
+      render();
+    };
+
+    render();
+  </script>
+</body>
+</html>

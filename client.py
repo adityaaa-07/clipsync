@@ -1,7 +1,11 @@
 import asyncio, base64, ctypes, hashlib, io, json, os, signal, sys, tempfile, threading
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import pyperclip, websockets
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from utility.receive_toggle import is_receive_enabled, set_receive_enabled
+from utility.send_toggle import is_send_enabled, set_send_enabled
 
 try:
     from PIL import Image, ImageGrab
@@ -46,6 +50,8 @@ def parse_target(raw_url: str, raw_room: str = "") -> tuple[str, str]:
         rest = value[len("clipsync://"):].strip("/")
         if rest.lower() == "stop":
             return "stop", ""
+        if rest.lower().startswith("prefs"):
+            return "prefs", rest
         value = "https://" + rest
     elif "://" not in value:
         value = "https://" + value
@@ -54,6 +60,15 @@ def parse_target(raw_url: str, raw_room: str = "") -> tuple[str, str]:
     path_room = parsed.path.strip("/").split("/")[0] if parsed.path.strip("/") else ""
     room = "".join(ch for ch in (raw_room or path_room).upper() if ch.isalnum())
     return f"{scheme}://{parsed.netloc}/ws/room/{room}", room
+
+
+def apply_prefs_uri(rest: str) -> None:
+    params = parse_qs(urlparse("clipsync://" + rest).query)
+    if "send" in params:
+        set_send_enabled(params["send"][0] in ("1", "true", "on"))
+    if "recv" in params:
+        set_receive_enabled(params["recv"][0] in ("1", "true", "on"))
+    log(f"[PREFS] Send={'ON' if is_send_enabled() else 'OFF'} Receive={'ON' if is_receive_enabled() else 'OFF'}")
 
 
 def get_seq() -> int | None:
@@ -110,6 +125,8 @@ def write_image(img) -> None:
 
 
 def apply_item(item: dict, state: dict) -> None:
+    if not is_receive_enabled():
+        return log("[PAUSED] Receive is OFF for this device.",)
     try:
         if item.get("kind") == "image":
             if not (Image and win32clipboard):
@@ -148,11 +165,17 @@ async def watch_clipboard(ws, state: dict) -> None:
         state["seq"] = get_seq()
         if kind == "image" and h != state["hash"]:
             state["hash"], state["text"] = h, ""
+            if not is_send_enabled():
+                log("[PAUSED] Send is OFF (skipped image).")
+                continue
             url = await loop.run_in_executor(None, img_to_url, value)
             await ws.send(json.dumps({"type": "image", "data": url, "name": "screenshot.png"}))
             log("[SENT IMAGE] screenshot.png")
         elif kind == "text" and value != state["text"]:
             state["text"], state["hash"] = value, ""
+            if not is_send_enabled():
+                log("[PAUSED] Send is OFF (skipped text).")
+                continue
             await ws.send(json.dumps({"type": "clip", "text": value}))
             log(f"[SENT TEXT] {value[:60]}")
 
@@ -178,9 +201,14 @@ def start_logout(loop: asyncio.AbstractEventLoop, stop: asyncio.Event) -> None:
     def reader() -> None:
         while not stop.is_set():
             try:
-                if input().strip().lower() == "logout":
+                cmd = input().strip().lower()
+                if cmd == "logout":
                     loop.call_soon_threadsafe(stop.set)
                     return
+                if cmd in ("send on", "send off"):
+                    log(f"[PREFS] Send={'ON' if set_send_enabled(cmd.endswith('on')) else 'OFF'}")
+                elif cmd in ("recv on", "recv off"):
+                    log(f"[PREFS] Receive={'ON' if set_receive_enabled(cmd.endswith('on')) else 'OFF'}")
             except Exception:
                 return
     threading.Thread(target=reader, daemon=True).start()
@@ -191,6 +219,8 @@ async def main() -> None:
     if not raw_url:
         return
     ws_url, room = parse_target(raw_url, sys.argv[2] if len(sys.argv) > 2 else "")
+    if ws_url == "prefs":
+        return apply_prefs_uri(room)
     stop_previous()
     if ws_url == "stop":
         PID_FILE.unlink(missing_ok=True)
